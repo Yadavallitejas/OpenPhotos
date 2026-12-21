@@ -5,13 +5,18 @@ import android.util.Log
 import com.qaxlabs.openphotos.data.SecureStore
 import com.qaxlabs.openphotos.data.TelegramClient
 import com.qaxlabs.openphotos.data.VaultChannelRepository
+import com.qaxlabs.openphotos.data.VaultIndexAlbumEntry
 import com.qaxlabs.openphotos.data.VaultIndexDelta
 import com.qaxlabs.openphotos.data.VaultIndexEntryV2
 import com.qaxlabs.openphotos.data.VaultIndexV2
 import com.qaxlabs.openphotos.data.VaultIndexV2Spec
+import com.qaxlabs.openphotos.data.db.AlbumDao
 import com.qaxlabs.openphotos.data.db.UnifiedMediaRelation
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -23,6 +28,7 @@ import kotlinx.serialization.json.Json
 import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -33,15 +39,28 @@ class VaultIndexJournalEngine @Inject constructor(
     private val client: TelegramClient,
     private val vaultChannelRepository: VaultChannelRepository,
     private val secureStore: SecureStore,
+    private val albumDao: AlbumDao,
     @ApplicationContext private val context: Context,
 ) {
     companion object {
         private const val TAG = "VaultIndexJournalEngine"
-        private const val COMPACTION_THRESHOLD = 50
+        private const val COMPACTION_THRESHOLD = 30
+    }
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
     }
 
     private val journalMutex = Mutex()
     private var deltaCountSinceSnapshot = 0
+    private val sequenceCounter = AtomicLong(System.currentTimeMillis() / 1000L)
+
+    fun updateSequenceWatermark(seq: Long) {
+        sequenceCounter.updateAndGet { current -> maxOf(current, seq) }
+    }
+
+    private fun nextSequence(): Long = sequenceCounter.incrementAndGet()
 
     /**
      * Appends an incremental delta journal entry to Telegram without rewriting the full snapshot.
@@ -54,7 +73,7 @@ class VaultIndexJournalEngine @Inject constructor(
         withContext(Dispatchers.IO) {
             try {
                 val chatId = vaultChannelRepository.getOrCreateVaultChannel()
-                val nextSeq = (secureStore.getIndexMessageId() ?: 100L) + 1L
+                val nextSeq = nextSequence()
 
                 val delta = VaultIndexDelta(
                     version = 2,
@@ -65,7 +84,7 @@ class VaultIndexJournalEngine @Inject constructor(
                     updatedFiles = updated,
                 )
 
-                val jsonText = Json.encodeToString(delta)
+                val jsonText = json.encodeToString(delta)
                 val tmpFile = File(context.cacheDir, "${VaultIndexV2Spec.JOURNAL_PREFIX}$nextSeq.json")
                 tmpFile.writeText(jsonText)
 
@@ -76,21 +95,10 @@ class VaultIndexJournalEngine @Inject constructor(
                     TdApi.FormattedText(VaultIndexV2Spec.JOURNAL_CAPTION, emptyArray()),
                 )
 
-                val sendReq = TdApi.SendMessage().also {
-                    it.chatId = chatId
-                    it.inputMessageContent = inputDoc
-                }
-
-                val tempMessage = client.send(sendReq) as TdApi.Message
-                withTimeout(PUSH_TIMEOUT_MS) {
-                    client.updates
-                        .filterIsInstance<TdApi.UpdateMessageSendSucceeded>()
-                        .first { it.oldMessageId == tempMessage.id }
-                }
-
+                sendDocumentAndAwait(chatId, inputDoc)
                 tmpFile.delete()
                 deltaCountSinceSnapshot++
-                Log.d(TAG, "Appended journal delta seq=$nextSeq with ${added.size} added files.")
+                Log.d(TAG, "Appended journal delta seq=$nextSeq with ${added.size} added, ${updated.size} updated, ${deletedIds.size} deleted.")
                 true
             } catch (e: Exception) {
                 Log.e(TAG, "appendDelta failed (non-fatal): ${e.message}", e)
@@ -101,33 +109,51 @@ class VaultIndexJournalEngine @Inject constructor(
 
     /**
      * Creates a full consolidated [VaultIndexV2] snapshot document and uploads/edits it in Telegram.
+     * Only serializes items that actually exist in Telegram cloud ([telegramMessageId] != 0).
      */
     suspend fun createAndPushSnapshot(relations: List<UnifiedMediaRelation>): VaultIndexV2? = journalMutex.withLock {
         withContext(Dispatchers.IO) {
             try {
                 val chatId = vaultChannelRepository.getOrCreateVaultChannel()
-                val nextSeq = (secureStore.getIndexMessageId() ?: 100L) + 1L
+                val nextSeq = nextSequence()
 
-                val entries = relations.map { rel ->
-                    val isVideo = rel.media.mimeType.startsWith("video/")
+                val allAlbums = runCatching { albumDao.getAllAlbums() }.getOrDefault(emptyList())
+                val crossRefs = runCatching { albumDao.getAllCrossRefs() }.getOrDefault(emptyList())
+                val albumsByMediaId = crossRefs.groupBy({ it.mediaId }, { it.albumId })
+
+                val cloudRelations = relations.filter {
+                    val msgId = it.remoteMetadata?.telegramMessageId ?: 0L
+                    msgId != 0L
+                }
+
+                val entries = cloudRelations.map { rel ->
                     VaultIndexEntryV2(
                         id = rel.media.id,
-                        messageId = rel.remoteMetadata?.telegramMessageId ?: 0L,
+                        messageId = rel.remoteMetadata!!.telegramMessageId,
                         filename = rel.media.filename,
                         sizeBytes = rel.media.sizeBytes,
                         checksum = rel.media.sha256,
                         takenAt = Instant.ofEpochMilli(rel.media.createdAt).toString(),
-                        uploadedAt = Instant.ofEpochMilli(rel.remoteMetadata?.uploadedAt ?: rel.media.modifiedAt).toString(),
+                        uploadedAt = Instant.ofEpochMilli(rel.remoteMetadata.uploadedAt).toString(),
                         mimeType = rel.media.mimeType,
                         localUri = rel.localMetadata?.localUri ?: "",
-                        chatId = rel.remoteMetadata?.telegramChatId ?: chatId,
-                        thumbnailRemoteId = rel.remoteMetadata?.thumbnailRemoteId,
+                        chatId = rel.remoteMetadata.telegramChatId.takeIf { it != 0L } ?: chatId,
+                        thumbnailRemoteId = rel.remoteMetadata.thumbnailRemoteId,
                         favorite = rel.media.favorite,
                         trashState = rel.media.trashState,
-                        albums = emptyList(),
+                        albums = albumsByMediaId[rel.media.id] ?: emptyList(),
                         width = rel.media.width,
                         height = rel.media.height,
                         durationMs = rel.media.durationMs,
+                    )
+                }
+
+                val albumEntries = allAlbums.map { album ->
+                    VaultIndexAlbumEntry(
+                        id = album.albumId,
+                        title = album.title,
+                        createdAt = Instant.ofEpochMilli(album.createdAt).toString(),
+                        coverIndexId = album.coverMediaId,
                     )
                 }
 
@@ -136,10 +162,10 @@ class VaultIndexJournalEngine @Inject constructor(
                     sequenceNumber = nextSeq,
                     createdAt = Instant.now().toString(),
                     files = entries,
-                    albums = emptyList(),
+                    albums = albumEntries,
                 )
 
-                val jsonText = Json.encodeToString(snapshot)
+                val jsonText = json.encodeToString(snapshot)
                 val tmpFile = File(context.cacheDir, VaultIndexV2Spec.V2_INDEX_FILENAME)
                 tmpFile.writeText(jsonText)
 
@@ -159,7 +185,7 @@ class VaultIndexJournalEngine @Inject constructor(
                             it.inputMessageContent = inputDoc
                         }
                         client.send(editReq)
-                        Log.d(TAG, "Edited V2 snapshot message $cachedMsgId")
+                        Log.d(TAG, "Edited V2 snapshot message $cachedMsgId (${entries.size} files, ${albumEntries.size} albums)")
                     } catch (_: Exception) {
                         secureStore.clearIndexMessageId()
                         sendNewSnapshotMessage(chatId, inputDoc)
@@ -168,6 +194,7 @@ class VaultIndexJournalEngine @Inject constructor(
                     sendNewSnapshotMessage(chatId, inputDoc)
                 }
 
+                tmpFile.delete()
                 deltaCountSinceSnapshot = 0
                 snapshot
             } catch (e: Exception) {
@@ -178,19 +205,27 @@ class VaultIndexJournalEngine @Inject constructor(
     }
 
     private suspend fun sendNewSnapshotMessage(chatId: Long, inputDoc: TdApi.InputMessageDocument) {
+        val permId = sendDocumentAndAwait(chatId, inputDoc)
+        secureStore.setIndexMessageId(permId)
+        Log.i(TAG, "Sent new V2 index snapshot message permanent ID = $permId")
+    }
+
+    private suspend fun sendDocumentAndAwait(chatId: Long, inputDoc: TdApi.InputMessageDocument): Long = coroutineScope {
         val sendReq = TdApi.SendMessage().also {
             it.chatId = chatId
             it.inputMessageContent = inputDoc
         }
-        val tempMsg = client.send(sendReq) as TdApi.Message
-        val success = withTimeout(PUSH_TIMEOUT_MS) {
-            client.updates
-                .filterIsInstance<TdApi.UpdateMessageSendSucceeded>()
-                .first { it.oldMessageId == tempMsg.id }
+        var tempId = 0L
+        val completion = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(PUSH_TIMEOUT_MS) {
+                client.updates
+                    .filterIsInstance<TdApi.UpdateMessageSendSucceeded>()
+                    .first { tempId != 0L && it.oldMessageId == tempId }
+            }
         }
-        val permId = success.message.id
-        secureStore.setIndexMessageId(permId)
-        Log.i(TAG, "Sent new V2 index snapshot message permanent ID = $permId")
+        val tempMsg = client.send(sendReq) as TdApi.Message
+        tempId = tempMsg.id
+        completion.await().message.id
     }
 
     fun shouldCompacting(): Boolean = deltaCountSinceSnapshot >= COMPACTION_THRESHOLD

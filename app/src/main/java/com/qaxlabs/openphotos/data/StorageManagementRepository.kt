@@ -1,10 +1,12 @@
 package com.qaxlabs.openphotos.data
 
+import android.app.RecoverableSecurityException
 import android.content.Context
+import android.content.IntentSender
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.util.Log
-import com.qaxlabs.openphotos.data.db.LocalMediaMetadataEntity
-import com.qaxlabs.openphotos.data.db.MediaEntity
-import com.qaxlabs.openphotos.data.db.RemoteMediaMetadataEntity
 import com.qaxlabs.openphotos.data.db.UnifiedMediaDao
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -21,16 +23,32 @@ data class StorageStats(
     val localCount: Int = 0,
     val cloudCount: Int = 0,
     val backedUpCount: Int = 0,
+    val remoteOnlyCount: Int = 0,
+    val localOnlyCount: Int = 0,
     val pendingCount: Int = 0,
     val failedCount: Int = 0,
     val totalLocalBytes: Long = 0L,
+    val totalCloudBytes: Long = 0L,
     val thumbnailCacheBytes: Long = 0L,
     val fullresCacheBytes: Long = 0L,
     val recoverableBytes: Long = 0L,
 )
 
 /**
- * Repository managing independent local/cloud deletion, space recovery, and storage analytics.
+ * Result of requesting local device file deletion (supporting Android 11+ Scoped Storage consent).
+ */
+sealed interface LocalDeletionOutcome {
+    data class Completed(val freedBytes: Long, val deletedCount: Int) : LocalDeletionOutcome
+    data class RequiresConfirmation(
+        val intentSender: IntentSender,
+        val mediaIds: List<String>,
+        val expectedFreedBytes: Long,
+    ) : LocalDeletionOutcome
+}
+
+/**
+ * Repository managing independent local/cloud deletion, Scoped Storage delete requests,
+ * trash/restore, space recovery, cache cleanup, and storage analytics.
  */
 @Singleton
 class StorageManagementRepository @Inject constructor(
@@ -44,34 +62,91 @@ class StorageManagementRepository @Inject constructor(
     }
 
     /**
-     * Deletes the local device file while preserving the Telegram cloud copy and remote index.
+     * Attempts to delete a local device file (via File.delete or ContentResolver.delete)
+     * while preserving any Telegram cloud copy.
      */
     suspend fun deleteDeviceCopy(item: UnifiedMediaItem): Boolean = withContext(Dispatchers.IO) {
-        try {
-            // Delete local file if present on filesystem
-            val path = item.devicePath
-            if (!path.isNullOrEmpty()) {
-                val file = File(path)
-                if (file.exists()) {
-                    file.delete()
-                }
-            }
-
-            // Update database backupStatus to REMOTE_ONLY if backed up
-            val relation = unifiedMediaDao.getById(item.id)
-            if (relation != null && relation.remoteMetadata != null) {
-                val updatedMedia = relation.media.copy(backupStatus = BackupStatus.REMOTE_ONLY.name)
-                unifiedMediaDao.upsertUnifiedMedia(updatedMedia, null, relation.remoteMetadata)
-            } else {
-                unifiedMediaDao.deleteById(item.id)
-            }
-
-            Log.i(TAG, "Deleted local device copy for media id=${item.id}")
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to delete local copy: ${e.message}", e)
-            false
+        val deleted = tryDeleteLocalFileDirect(item.devicePath, item.localUri)
+        if (deleted) {
+            markLocalCopyRemovedInDb(item.id)
         }
+        deleted
+    }
+
+    /**
+     * Attempts to delete local copies for [items] and returns a [LocalDeletionOutcome].
+     * On Android 11+ (API 30+), if direct deletion is blocked by Scoped Storage,
+     * returns [LocalDeletionOutcome.RequiresConfirmation] with a system [IntentSender].
+     */
+    suspend fun deleteDeviceCopiesWithConsent(items: List<UnifiedMediaItem>): LocalDeletionOutcome = withContext(Dispatchers.IO) {
+        var freedBytes = 0L
+        var deletedCount = 0
+        val needsConsentUris = mutableListOf<Uri>()
+        val needsConsentIds = mutableListOf<String>()
+        var expectedConsentBytes = 0L
+
+        for (item in items) {
+            val uri = item.localUri
+            if (tryDeleteLocalFileDirect(item.devicePath, uri)) {
+                freedBytes += item.sizeBytes
+                deletedCount++
+                markLocalCopyRemovedInDb(item.id)
+            } else if (uri != null && uri.scheme == "content") {
+                needsConsentUris.add(uri)
+                needsConsentIds.add(item.id)
+                expectedConsentBytes += item.sizeBytes
+            }
+        }
+
+        if (needsConsentUris.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, needsConsentUris)
+            return@withContext LocalDeletionOutcome.RequiresConfirmation(
+                intentSender = pendingIntent.intentSender,
+                mediaIds = needsConsentIds,
+                expectedFreedBytes = expectedConsentBytes,
+            )
+        }
+
+        LocalDeletionOutcome.Completed(freedBytes, deletedCount)
+    }
+
+    /**
+     * Finalizes Room state after the user grants Scoped Storage delete confirmation.
+     */
+    suspend fun confirmDeviceCopiesDeleted(mediaIds: List<String>) = withContext(Dispatchers.IO) {
+        for (id in mediaIds) {
+            markLocalCopyRemovedInDb(id)
+        }
+    }
+
+    private suspend fun markLocalCopyRemovedInDb(mediaId: String) {
+        val relation = unifiedMediaDao.getById(mediaId) ?: return
+        val hasRemote = relation.remoteMetadata != null && relation.remoteMetadata.telegramMessageId != 0L
+        if (hasRemote) {
+            unifiedMediaDao.clearLocalMetadataAndMarkRemoteOnly(mediaId)
+        } else {
+            unifiedMediaDao.deleteById(mediaId)
+        }
+    }
+
+    private fun tryDeleteLocalFileDirect(devicePath: String?, localUri: Uri?): Boolean {
+        if (localUri != null && localUri.scheme == "content") {
+            val rows = runCatching {
+                context.contentResolver.delete(localUri, null, null)
+            }.getOrElse { e ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && e is RecoverableSecurityException) {
+                    Log.d(TAG, "RecoverableSecurityException for $localUri")
+                }
+                0
+            }
+            if (rows > 0) return true
+        }
+        if (!devicePath.isNullOrBlank()) {
+            val file = File(devicePath)
+            if (!file.exists()) return true
+            if (file.delete()) return true
+        }
+        return false
     }
 
     /**
@@ -93,84 +168,113 @@ class StorageManagementRepository @Inject constructor(
             }
         }
 
-        // Update Room database status
         val relation = unifiedMediaDao.getById(item.id)
         if (relation != null) {
             if (relation.localMetadata != null) {
-                val updatedMedia = relation.media.copy(backupStatus = BackupStatus.LOCAL_ONLY.name)
-                unifiedMediaDao.upsertUnifiedMedia(updatedMedia, relation.localMetadata, null)
+                unifiedMediaDao.clearRemoteMetadataAndMarkLocalOnly(item.id)
             } else {
                 unifiedMediaDao.deleteById(item.id)
             }
         }
 
-        // Push index update
-        indexRepository.pushIndex()
+        indexRepository.pushFullSnapshot()
         cloudDeleted
     }
 
     /**
-     * Deletes both local device file and Telegram cloud copy.
+     * Deletes both local device file and Telegram cloud copy permanently.
      */
     suspend fun deleteEverywhere(item: UnifiedMediaItem): Boolean = withContext(Dispatchers.IO) {
         val localSuccess = deleteDeviceCopy(item)
         val cloudSuccess = deleteCloudCopy(item)
         unifiedMediaDao.deleteById(item.id)
-        indexRepository.pushIndex()
+        indexRepository.pushFullSnapshot()
         localSuccess || cloudSuccess
+    }
+
+    suspend fun moveToTrash(mediaIds: List<String>) = withContext(Dispatchers.IO) {
+        mediaIds.forEach { unifiedMediaDao.setTrashState(it, true) }
+        indexRepository.pushFullSnapshot()
+    }
+
+    suspend fun restoreFromTrash(mediaIds: List<String>) = withContext(Dispatchers.IO) {
+        mediaIds.forEach { unifiedMediaDao.setTrashState(it, false) }
+        indexRepository.pushFullSnapshot()
     }
 
     /**
      * Identifies verified backed-up items and deletes local files to free up space.
+     * Supports Android 11+ Scoped Storage confirmation if needed.
+     */
+    suspend fun freeUpSpaceWithConsent(): LocalDeletionOutcome = withContext(Dispatchers.IO) {
+        val allRelations = unifiedMediaDao.getAllMediaSnapshot()
+        val candidates = allRelations
+            .map { it.toDomain() }
+            .filter {
+                it.backupStatus == BackupStatus.BACKED_UP &&
+                    it.telegramMessageId != null &&
+                    it.telegramMessageId != 0L &&
+                    (it.localUri != null || !it.devicePath.isNullOrBlank())
+            }
+        deleteDeviceCopiesWithConsent(candidates)
+    }
+
+    /**
+     * Legacy helper for non-UI callers.
      */
     suspend fun freeUpSpace(): Long = withContext(Dispatchers.IO) {
-        var freedBytes = 0L
-        val allRelations = unifiedMediaDao.getUnifiedMediaPaged(limit = 10_000, offset = 0)
+        when (val outcome = freeUpSpaceWithConsent()) {
+            is LocalDeletionOutcome.Completed -> outcome.freedBytes
+            is LocalDeletionOutcome.RequiresConfirmation -> 0L
+        }
+    }
 
-        for (rel in allRelations) {
-            val domain = rel.toDomain()
-            // Verify item is backed up to Telegram and local file exists
-            if (domain.backupStatus == BackupStatus.BACKED_UP &&
-                domain.telegramMessageId != null &&
-                !domain.devicePath.isNullOrEmpty()
-            ) {
-                val file = File(domain.devicePath)
-                if (file.exists() && file.length() > 0) {
-                    val size = file.length()
-                    if (file.delete()) {
-                        freedBytes += size
-                        // Transition status to REMOTE_ONLY
-                        val updatedMedia = rel.media.copy(backupStatus = BackupStatus.REMOTE_ONLY.name)
-                        unifiedMediaDao.upsertUnifiedMedia(updatedMedia, null, rel.remoteMetadata)
-                    }
+    /**
+     * Clears cached thumbnails and downloaded full-res files in `<cacheDir>`.
+     */
+    suspend fun clearCache(): Long = withContext(Dispatchers.IO) {
+        var cleared = 0L
+        listOf("vault_thumbnails", "vault_fullres").forEach { dirName ->
+            val dir = File(context.cacheDir, dirName)
+            if (dir.exists()) {
+                dir.walkTopDown().filter { it.isFile }.forEach { f ->
+                    val len = f.length()
+                    if (f.delete()) cleared += len
                 }
             }
         }
-
-        Log.i(TAG, "Free Up Space completed. Recovered ${freedBytes / (1024 * 1024)} MB.")
-        freedBytes
+        cleared
     }
 
     /**
      * Calculates storage statistics for the dashboard.
      */
     suspend fun calculateStorageStats(): StorageStats = withContext(Dispatchers.IO) {
-        val relations = unifiedMediaDao.getUnifiedMediaPaged(limit = 10_000, offset = 0)
+        val relations = unifiedMediaDao.getAllMediaSnapshot()
         var localCount = 0
         var cloudCount = 0
         var backedUpCount = 0
+        var remoteOnlyCount = 0
+        var localOnlyCount = 0
         var pendingCount = 0
         var failedCount = 0
         var totalLocalBytes = 0L
+        var totalCloudBytes = 0L
         var recoverableBytes = 0L
 
         for (rel in relations) {
             val status = rel.media.backupStatus
             val isLocal = rel.localMetadata != null
-            val isRemote = rel.remoteMetadata != null
+            val isRemote = rel.remoteMetadata != null && rel.remoteMetadata.telegramMessageId != 0L
 
-            if (isLocal) localCount++
-            if (isRemote) cloudCount++
+            if (isLocal) {
+                localCount++
+                totalLocalBytes += rel.media.sizeBytes
+            }
+            if (isRemote) {
+                cloudCount++
+                totalCloudBytes += rel.media.sizeBytes
+            }
 
             when (status) {
                 BackupStatus.BACKED_UP.name -> {
@@ -179,12 +283,10 @@ class StorageManagementRepository @Inject constructor(
                         recoverableBytes += rel.media.sizeBytes
                     }
                 }
+                BackupStatus.REMOTE_ONLY.name -> remoteOnlyCount++
+                BackupStatus.LOCAL_ONLY.name -> localOnlyCount++
                 BackupStatus.PENDING_BACKUP.name, BackupStatus.UPLOADING.name -> pendingCount++
                 BackupStatus.FAILED.name -> failedCount++
-            }
-
-            if (isLocal) {
-                totalLocalBytes += rel.media.sizeBytes
             }
         }
 
@@ -198,9 +300,12 @@ class StorageManagementRepository @Inject constructor(
             localCount = localCount,
             cloudCount = cloudCount,
             backedUpCount = backedUpCount,
+            remoteOnlyCount = remoteOnlyCount,
+            localOnlyCount = localOnlyCount,
             pendingCount = pendingCount,
             failedCount = failedCount,
             totalLocalBytes = totalLocalBytes,
+            totalCloudBytes = totalCloudBytes,
             thumbnailCacheBytes = thumbBytes,
             fullresCacheBytes = fullresBytes,
             recoverableBytes = recoverableBytes,

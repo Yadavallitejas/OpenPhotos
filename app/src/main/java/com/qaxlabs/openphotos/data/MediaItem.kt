@@ -23,6 +23,8 @@ data class MediaItem(
     val dateAdded: Long,
     /** Absolute file-system path; may be null on some storage providers. */
     val absolutePath: String? = null,
+    /** Device folder / MediaStore bucket name (e.g. "Camera", "Screenshots"). */
+    val bucketName: String? = null,
 ) {
     val isVideo: Boolean get() = mimeType.startsWith("video/")
     val isImage: Boolean get() = mimeType.startsWith("image/")

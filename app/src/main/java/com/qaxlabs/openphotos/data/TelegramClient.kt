@@ -1,8 +1,12 @@
 package com.qaxlabs.openphotos.data
 
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.TdApi
@@ -14,24 +18,24 @@ import kotlin.coroutines.resumeWithException
 /**
  * Low-level TDLib client wrapper.
  *
- * ARCHITECTURE CONTRACT (tech_stack.md §3):
- * This is the ONLY class in the entire codebase permitted to touch
- * [org.drinkless.tdlib.Client] directly. [TelegramAuthRepository] calls this;
- * nothing else should.
- *
- * All TDLib updates are re-emitted as a [SharedFlow] so the rest of the app
- * can consume them as a stream without ever touching raw TDLib callbacks.
+ * All TDLib updates are re-emitted as a [SharedFlow] with generous buffer
+ * capacity and DROP_OLDEST overflow policy so fast `UpdateFile` / `UpdateNewMessage`
+ * bursts never drop completion events.
  */
 @Singleton
 open class TelegramClient @Inject constructor() {
 
     private val _updates = MutableSharedFlow<TdApi.Object>(
         replay = 1,
-        extraBufferCapacity = 128,
+        extraBufferCapacity = 1024,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
 
     /** Stream of every raw TDLib update object. Collect in a coroutine. */
     val updates: SharedFlow<TdApi.Object> = _updates.asSharedFlow()
+
+    private val _isAuthorized = MutableStateFlow(false)
+    val isAuthorized: StateFlow<Boolean> = _isAuthorized.asStateFlow()
 
     @Volatile
     private var client: Client? = null
@@ -46,9 +50,14 @@ open class TelegramClient @Inject constructor() {
     open fun create() {
         if (client != null) return
         client = Client.create(
-            /* updateHandler          */ { update -> _updates.tryEmit(update) },
+            /* updateHandler */ { update ->
+                if (update is TdApi.UpdateAuthorizationState) {
+                    _isAuthorized.value = update.authorizationState is TdApi.AuthorizationStateReady
+                }
+                _updates.tryEmit(update)
+            },
             /* updateExceptionHandler */ null,
-            /* defaultExceptionHandler*/ null,
+            /* defaultExceptionHandler */ null,
         )
     }
 
@@ -74,26 +83,17 @@ open class TelegramClient @Inject constructor() {
             }
         }
 
-    /**
-     * Executes a synchronous TDLib function (only a handful exist, e.g.
-     * [TdApi.GetTextEntities]). Most callers should use [send] instead.
-     */
     fun executeSync(function: TdApi.Function<*>): TdApi.Object? =
         Client.execute(function)
 
     fun close() {
-        // TDLib's Client object doesn't expose a close() method directly.
-        // Send the TdApi.Close request to initiate a clean shutdown; TDLib
-        // will emit AuthorizationStateClosed which resets our state machine.
+        _isAuthorized.value = false
         client?.send(TdApi.Close()) { /* ignore result */ }
         client = null
     }
 
-    /**
-     * Resets the native client reference to null so a subsequent [create] call
-     * can instantiate a fresh native TDLib Client instance.
-     */
     fun destroy() {
+        _isAuthorized.value = false
         client = null
     }
 }

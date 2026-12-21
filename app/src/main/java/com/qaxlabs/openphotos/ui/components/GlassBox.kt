@@ -9,23 +9,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.dp
-import com.qaxlabs.openphotos.ui.theme.Panel
 
 /**
- * Universal Glass Container (design_system.md §5 & §10).
- *
- * Implements the frosted glass panel visual spec:
- *  - Panel base color (`#12141C`) at 88% opacity for crisp legibility and depth.
- *  - 1px top-edge highlight border (`rgba(255, 255, 255, 0.14)`).
- *  - Soft ambient drop shadow to lift floating chrome over Void background (`#0A0B10`).
- *  - Rounded corner shape clipping.
- *
- * Children composables (text, icons, buttons) render 100% sharp and un-blurred.
+ * Tonal surface container styled after Google Photos Material 3 cards and bars.
  */
 @Composable
 fun GlassBox(
@@ -33,25 +21,14 @@ fun GlassBox(
     shape: Shape = RoundedCornerShape(16.dp),
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val panelColor = Panel // = Panel token (#12141C)
-    val bg = panelColor.copy(alpha = 0.88f)
-
-    val topHighlight = Brush.verticalGradient(
-        0f to Color.White.copy(alpha = 0.14f),
-        1f to Color.Transparent,
-    )
+    val bg = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.94f)
+    val borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
 
     Box(
         modifier = modifier
-            .shadow(
-                elevation = 16.dp,
-                shape = shape,
-                ambientColor = Color.Black.copy(alpha = 0.50f),
-                spotColor = Color.Black.copy(alpha = 0.25f),
-            )
             .clip(shape)
             .drawBehind { drawRect(color = bg) }
-            .border(width = 1.dp, brush = topHighlight, shape = shape),
+            .border(width = 1.dp, color = borderColor, shape = shape),
         content = content,
     )
 }

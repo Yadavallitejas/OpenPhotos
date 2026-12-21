@@ -37,8 +37,8 @@ class MediaStoreContentObserver @Inject constructor(
      * Registers observers on MediaStore Images and Video URIs.
      */
     fun register(scope: CoroutineScope, onChange: () -> Unit) {
-        if (isRegistered) return
         this.onChangeCallback = onChange
+        if (isRegistered) return
 
         try {
             val resolver = context.contentResolver

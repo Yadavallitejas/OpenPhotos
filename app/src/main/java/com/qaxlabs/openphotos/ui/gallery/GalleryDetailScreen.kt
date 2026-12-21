@@ -1,7 +1,11 @@
 package com.qaxlabs.openphotos.ui.gallery
 
+import android.app.Activity
+import android.content.Intent
 import android.net.Uri
-import kotlin.OptIn
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
@@ -10,27 +14,39 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.ImageNotSupported
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.LibraryAdd
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -39,6 +55,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem as Media3MediaItem
 import androidx.media3.common.util.UnstableApi
@@ -48,11 +67,9 @@ import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import com.qaxlabs.openphotos.data.BackupStatus
 import com.qaxlabs.openphotos.data.ViewerFileState
-import com.qaxlabs.openphotos.ui.components.GlassBox
-import com.qaxlabs.openphotos.ui.theme.DataTextStyle
-import com.qaxlabs.openphotos.ui.theme.Mist
-import com.qaxlabs.openphotos.ui.theme.Signal
+import com.qaxlabs.openphotos.ui.util.formatDuration
 import com.qaxlabs.openphotos.ui.util.formatFileSize
 import kotlinx.coroutines.delay
 import java.io.File
@@ -64,18 +81,14 @@ import java.time.format.FormatStyle
 private const val MAX_ZOOM = 5f
 private const val MIN_ZOOM = 1f
 
+private val detailDateFormatter = DateTimeFormatter
+    .ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+    .withZone(ZoneId.systemDefault())
+
 /**
- * Full-screen Vault Viewer (design_system.md §10.4).
- *
- * - Pure black background.
- * - Swipeable HorizontalPager.
- * - Full-resolution fetch on page settle.
- * - Pinch-to-zoom + double-tap-to-zoom on images.
- * - In-app video playback via Media3 ExoPlayer.
- * - Explicit Download action -> MediaStore save.
- * - Glass control bars top and bottom, fade on tap.
+ * Full-screen Google Photos-style media viewer.
  */
-@OptIn(ExperimentalSharedTransitionApi::class)
+@OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryDetailScreen(
     initialIndexId: String,
@@ -86,18 +99,50 @@ fun GalleryDetailScreen(
 ) {
     val items by vm.combinedItems.collectAsStateWithLifecycle()
     val viewerStateMap by vm.viewerStateMap.collectAsStateWithLifecycle()
+    val albums by vm.allAlbums.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Consume download results
+    var showInfoSheet by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
+    var showAlbumSheet by remember { mutableStateOf(false) }
+    var pendingDeleteIds by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val deleteConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && pendingDeleteIds.isNotEmpty()) {
+            vm.confirmDeviceCopiesDeleted(pendingDeleteIds)
+        }
+        pendingDeleteIds = emptyList()
+    }
+
     LaunchedEffect(Unit) {
         vm.downloadResult.collect { result ->
             when (result) {
-                is DownloadResult.Success ->
-                    snackbarHostState.showSnackbar("Saved to gallery ✓")
-                is DownloadResult.Failure ->
-                    snackbarHostState.showSnackbar("Download failed: ${result.reason}")
+                is DownloadResult.Success -> snackbarHostState.showSnackbar("Saved to device gallery")
+                is DownloadResult.Failure -> snackbarHostState.showSnackbar("Download failed: ${result.reason}")
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        vm.events.collect { event ->
+            when (event) {
+                is GalleryActionEvent.Message -> snackbarHostState.showSnackbar(event.text)
+                is GalleryActionEvent.ShareMedia -> {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = event.mimeType.ifBlank { "*/*" }
+                        putExtra(Intent.EXTRA_STREAM, event.uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, "Share via"))
+                }
+                is GalleryActionEvent.RequestDeviceDeleteConsent -> {
+                    pendingDeleteIds = event.mediaIds
+                    deleteConsentLauncher.launch(IntentSenderRequest.Builder(event.intentSender).build())
+                }
             }
         }
     }
@@ -113,7 +158,7 @@ fun GalleryDetailScreen(
                 .background(Color.Black),
             contentAlignment = Alignment.Center,
         ) {
-            CircularProgressIndicator(color = Signal)
+            CircularProgressIndicator(color = Color.White)
         }
         return
     }
@@ -121,23 +166,22 @@ fun GalleryDetailScreen(
     val pagerState = rememberPagerState(initialPage = targetPage) { items.size }
     val currentItem = items.getOrNull(pagerState.currentPage)
     var controlsVisible by remember { mutableStateOf(true) }
+    var isCurrentPageZoomed by remember { mutableStateOf(false) }
 
-    // Auto-hide controls after 3 s
-    LaunchedEffect(controlsVisible) {
-        if (controlsVisible) {
-            delay(3_000)
-            controlsVisible = false
+    // Fetch full-resolution image immediately on page change
+    LaunchedEffect(pagerState.currentPage, items.size) {
+        val current = items.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+        isCurrentPageZoomed = false
+        if (!current.isVideo) {
+            vm.fetchFullResolution(current.indexId)
         }
     }
 
-    // Fetch full-res when pager settles on a new page
-    LaunchedEffect(pagerState.currentPage) {
-        if (!pagerState.isScrollInProgress) {
-            items.getOrNull(pagerState.currentPage)?.let { item ->
-                if (item.entity != null) {
-                    vm.fetchFullResolution(item.indexId)
-                }
-            }
+    // Auto-hide controls after 4 s when not inspecting sheets
+    LaunchedEffect(controlsVisible, showInfoSheet, showDeleteDialog, showAlbumSheet) {
+        if (controlsVisible && !showInfoSheet && !showDeleteDialog && !showAlbumSheet) {
+            delay(4_000)
+            controlsVisible = false
         }
     }
 
@@ -152,53 +196,42 @@ fun GalleryDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .background(Color.Black)
-                .windowInsetsPadding(WindowInsets.systemBars)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = { controlsVisible = !controlsVisible },
-                ),
+                .background(Color.Black),
         ) {
-            // ── Swipeable Full-resolution Pager ──────────────────────────────
             HorizontalPager(
                 state = pagerState,
+                userScrollEnabled = !isCurrentPageZoomed,
                 modifier = Modifier.fillMaxSize(),
                 key = { items.getOrNull(it)?.indexId ?: it },
             ) { page ->
                 val item = items.getOrNull(page) ?: return@HorizontalPager
-                val fileState = item.indexId.let { viewerStateMap[it] } ?: ViewerFileState.Idle
+                val fileState = viewerStateMap[item.indexId] ?: ViewerFileState.Idle
                 if (item.isVideo) {
                     VideoPage(
                         item = item,
+                        isCurrentPage = pagerState.settledPage == page,
                         fileState = fileState,
-                        onFetchRequested = { vm.fetchFullResolution(item.indexId) },
+                        onFetchRequested = { vm.fetchFullResolution(item.indexId, forceRetry = true) },
+                        onTap = { controlsVisible = !controlsVisible },
                     )
                 } else {
                     ImagePage(
                         item = item,
                         fileState = fileState,
+                        onRetry = { vm.fetchFullResolution(item.indexId, forceRetry = true) },
                         sharedTransitionScope = sharedTransitionScope,
                         animatedVisibilityScope = animatedVisibilityScope,
+                        onZoomChanged = { zoomed ->
+                            if (pagerState.currentPage == page) {
+                                isCurrentPageZoomed = zoomed
+                            }
+                        },
                         onTap = { controlsVisible = !controlsVisible },
                     )
                 }
             }
 
-            // ── Download loading overlay (shown while full-res is loading) ───
-            if (currentViewerState is ViewerFileState.Loading) {
-                LinearProgressIndicator(
-                    progress = { currentViewerState.progress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.TopCenter)
-                        .padding(top = 80.dp),
-                    color = Signal,
-                    trackColor = Color.White.copy(alpha = 0.1f),
-                )
-            }
-
-            // ── Floating Glass Top Control Bar ───────────────────────────────
+            // ── Top Google Photos Bar ───────────────────────────────────────
             AnimatedVisibility(
                 visible = controlsVisible,
                 enter = fadeIn(),
@@ -208,46 +241,131 @@ fun GalleryDetailScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
+                            )
+                        )
+                        .statusBarsPadding()
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
                 ) {
-                    GlassBox(
-                        shape = RoundedCornerShape(24.dp),
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            IconButton(onClick = onBack) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "Back",
-                                    tint = Color.White,
-                                )
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                tint = Color.White,
+                            )
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            val formattedDate = remember(currentItem?.takenAt) {
+                                val millis = normalizeEpochMillis(currentItem?.takenAt ?: 0L)
+                                if (millis > 0L) {
+                                    runCatching { detailDateFormatter.format(Instant.ofEpochMilli(millis)) }.getOrDefault("")
+                                } else ""
                             }
                             Text(
-                                text = currentItem?.displayName ?: "",
-                                style = MaterialTheme.typography.bodyMedium,
+                                text = formattedDate.ifBlank { currentItem?.displayName ?: "" },
+                                style = MaterialTheme.typography.titleSmall,
                                 color = Color.White,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
                             )
-                            Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "${pagerState.currentPage + 1} / ${items.size}",
-                                style = DataTextStyle,
-                                color = Color.White.copy(alpha = 0.7f),
-                                modifier = Modifier.padding(end = 12.dp),
+                                text = "${pagerState.currentPage + 1} of ${items.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.72f),
+                            )
+                        }
+
+                        if (currentItem != null) {
+                            // Favorite toggle
+                            IconButton(onClick = { vm.toggleFavorite(currentItem.indexId) }) {
+                                Icon(
+                                    imageVector = if (currentItem.favorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                                    contentDescription = "Favorite",
+                                    tint = if (currentItem.favorite) Color(0xFFFF6B81) else Color.White,
+                                )
+                            }
+
+                            // Backup status / Back up now action
+                            when {
+                                currentItem.hasCloudCopy -> {
+                                    IconButton(onClick = { showInfoSheet = true }) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CloudDone,
+                                            contentDescription = "Backed up in Telegram",
+                                            tint = Color(0xFF6DD58C),
+                                        )
+                                    }
+                                }
+                                currentItem.backupStatus == BackupStatus.UPLOADING || currentItem.backupStatus == BackupStatus.PENDING_BACKUP -> {
+                                    Box(
+                                        modifier = Modifier.size(48.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    IconButton(onClick = { vm.backupItem(currentItem.indexId) }) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CloudUpload,
+                                            contentDescription = "Back up to Telegram",
+                                            tint = Color.White,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── Download Progress Overlay ───────────────────────────────────
+            if (currentViewerState is ViewerFileState.Loading && currentItem?.isVideo == false) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 64.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.68f),
+                        shape = RoundedCornerShape(20.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                progress = { currentViewerState.progress.coerceAtLeast(0.05f) },
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            val pct = (currentViewerState.progress * 100).toInt()
+                            Text(
+                                text = if (pct > 0) "Loading original… $pct%" else "Loading original…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
                             )
                         }
                     }
                 }
             }
 
-            // ── Floating Glass Bottom Metadata + Download Bar ────────────────
+            // ── Bottom Google Photos Action Bar ─────────────────────────────
             AnimatedVisibility(
                 visible = controlsVisible && currentItem != null,
                 enter = fadeIn(),
@@ -255,47 +373,318 @@ fun GalleryDetailScreen(
                 modifier = Modifier.align(Alignment.BottomCenter),
             ) {
                 currentItem?.let { item ->
-                    val itemViewerState = viewerStateMap[item.indexId] ?: ViewerFileState.Idle
-                    DetailBottomBar(
-                        item = item,
-                        viewerState = itemViewerState,
-                        onDownload = { vm.downloadToGallery(item.indexId) },
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 16.dp),
-                    )
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f))
+                                )
+                            )
+                            .navigationBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            DetailActionButton(
+                                icon = Icons.Filled.Share,
+                                label = "Share",
+                                onClick = { vm.shareItem(item.indexId) },
+                            )
+                            DetailActionButton(
+                                icon = Icons.Filled.Download,
+                                label = if (item.hasLocalCopy) "On device" else "Download",
+                                enabled = !item.hasLocalCopy && item.hasCloudCopy,
+                                onClick = { vm.downloadToGallery(item.indexId) },
+                            )
+                            DetailActionButton(
+                                icon = Icons.Filled.LibraryAdd,
+                                label = "Album",
+                                onClick = { showAlbumSheet = true },
+                            )
+                            DetailActionButton(
+                                icon = Icons.Filled.Info,
+                                label = "Details",
+                                onClick = { showInfoSheet = true },
+                            )
+                            DetailActionButton(
+                                icon = Icons.Filled.DeleteOutline,
+                                label = "Delete",
+                                onClick = { showDeleteDialog = true },
+                            )
+                        }
+                    }
                 }
             }
         }
     }
+
+    // ── Details Bottom Sheet ────────────────────────────────────────────────
+    if (showInfoSheet && currentItem != null) {
+        ModalBottomSheet(
+            onDismissRequest = { showInfoSheet = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Details",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+
+                val millis = normalizeEpochMillis(currentItem.takenAt)
+                val dateText = if (millis > 0L) {
+                    runCatching { detailDateFormatter.format(Instant.ofEpochMilli(millis)) }.getOrDefault("Unknown")
+                } else "Unknown"
+
+                DetailMetaRow("Filename", currentItem.displayName)
+                DetailMetaRow("Date", dateText)
+                if (currentItem.width > 0 && currentItem.height > 0) {
+                    DetailMetaRow("Resolution", "${currentItem.width} × ${currentItem.height}")
+                }
+                if (currentItem.isVideo && currentItem.durationMs > 0L) {
+                    DetailMetaRow("Duration", currentItem.durationMs.formatDuration())
+                }
+                DetailMetaRow("Size & Type", "${currentItem.sizeBytes.formatFileSize()} • ${currentItem.mimeType}")
+                DetailMetaRow(
+                    "Storage",
+                    when {
+                        currentItem.hasLocalCopy && currentItem.hasCloudCopy -> "Backed up (On device + Telegram Vault)"
+                        currentItem.hasCloudCopy -> "Cloud only (Telegram Vault)"
+                        else -> "On device only (Not backed up)"
+                    }
+                )
+                if (!currentItem.devicePath.isNullOrBlank()) {
+                    DetailMetaRow("Device Path", currentItem.devicePath)
+                }
+                if (currentItem.hasCloudCopy) {
+                    DetailMetaRow("Telegram Message ID", "#${currentItem.telegramMessageId}")
+                }
+
+                if (currentItem.hasLocalCopy && currentItem.hasCloudCopy) {
+                    OutlinedButton(
+                        onClick = {
+                            showInfoSheet = false
+                            vm.deleteDeviceCopy(currentItem.indexId)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Delete device copy (keep in cloud)")
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Add to Album Sheet ──────────────────────────────────────────────────
+    if (showAlbumSheet && currentItem != null) {
+        ModalBottomSheet(
+            onDismissRequest = { showAlbumSheet = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 28.dp),
+            ) {
+                Text(
+                    text = "Add to album",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(8.dp),
+                )
+                if (albums.isEmpty()) {
+                    Text(
+                        text = "No albums yet. Create one in Collections.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(8.dp),
+                    )
+                } else {
+                    albums.forEach { album ->
+                        ListItem(
+                            headlineContent = { Text(album.title) },
+                            leadingContent = { Icon(Icons.Filled.PhotoLibrary, contentDescription = null) },
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    vm.addItemToAlbum(album.albumId, currentItem.indexId)
+                                    showAlbumSheet = false
+                                },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Google Photos Delete Options Dialog ─────────────────────────────────
+    if (showDeleteDialog && currentItem != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            title = { Text("Delete photo or video?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = when {
+                            currentItem.hasLocalCopy && currentItem.hasCloudCopy ->
+                                "Choose whether to move to Trash, remove only the device copy, or delete from Telegram cloud."
+                            currentItem.hasCloudCopy ->
+                                "This item is stored in your Telegram Vault."
+                            else ->
+                                "This item exists only on your device."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+
+                    TextButton(
+                        onClick = {
+                            showDeleteDialog = false
+                            vm.moveToTrash(currentItem.indexId)
+                            onBack()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Move to Trash")
+                    }
+
+                    if (currentItem.hasLocalCopy && currentItem.hasCloudCopy) {
+                        TextButton(
+                            onClick = {
+                                showDeleteDialog = false
+                                vm.deleteDeviceCopy(currentItem.indexId)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Delete from device only (keep cloud copy)")
+                        }
+                    }
+
+                    if (currentItem.hasCloudCopy) {
+                        TextButton(
+                            onClick = {
+                                showDeleteDialog = false
+                                vm.deleteCloudCopy(currentItem.indexId)
+                                if (!currentItem.hasLocalCopy) onBack()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Delete from Telegram cloud", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+
+                    TextButton(
+                        onClick = {
+                            showDeleteDialog = false
+                            vm.deleteEverywhere(currentItem.indexId)
+                            onBack()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Delete permanently everywhere", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showDeleteDialog = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
 }
 
-// ── Image page with pinch + double-tap zoom ───────────────────────────────────
+@Composable
+private fun DetailActionButton(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val alpha = if (enabled) 1f else 0.42f
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = Color.White.copy(alpha = alpha),
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = alpha),
+        )
+    }
+}
+
+@Composable
+private fun DetailMetaRow(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 private fun ImagePage(
     item: VaultGalleryItem,
     fileState: ViewerFileState,
+    onRetry: () -> Unit,
     sharedTransitionScope: SharedTransitionScope?,
     animatedVisibilityScope: AnimatedVisibilityScope?,
+    onZoomChanged: (Boolean) -> Unit,
     onTap: () -> Unit,
 ) {
     var scale by remember(item.indexId) { mutableFloatStateOf(1f) }
     var offset by remember(item.indexId) { mutableStateOf(Offset.Zero) }
-    var imageState by remember(item.indexId) { mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty) }
 
-    val imageSource = remember(item.indexId, fileState, item.thumbnailPath, item.localUri) {
+    LaunchedEffect(scale) {
+        onZoomChanged(scale > 1.05f)
+    }
+
+    val imageSource = remember(item.indexId, fileState, item.thumbnailPath, item.localUri, item.devicePath) {
         when {
-            fileState is ViewerFileState.Ready -> File(fileState.localPath)
-            item.localUri.startsWith("file://") -> {
-                val f = File(item.localUri.removePrefix("file://"))
-                if (f.exists() && f.length() > 0) f
-                else item.thumbnailPath?.let { File(it) } ?: Uri.parse(item.localUri)
+            fileState is ViewerFileState.Ready -> {
+                val p = fileState.localPath
+                if (p.startsWith("content://")) Uri.parse(p) else File(p)
             }
-            !item.thumbnailPath.isNullOrEmpty() -> File(item.thumbnailPath)
-            else -> Uri.parse(item.localUri)
+            item.localUri.startsWith("content://") -> Uri.parse(item.localUri)
+            item.localUri.startsWith("file://") -> File(item.localUri.removePrefix("file://"))
+            !item.devicePath.isNullOrBlank() -> File(item.devicePath)
+            !item.thumbnailPath.isNullOrBlank() -> File(item.thumbnailPath)
+            else -> null
         }
+    }
+
+    var imageState by remember(item.indexId, imageSource) {
+        mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
     }
 
     val sharedModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
@@ -312,134 +701,121 @@ private fun ImagePage(
             .fillMaxSize()
             .background(Color.Black)
             .pointerInput(item.indexId) {
-                var lastDoubleTapTime = 0L
-                awaitEachGesture {
-                    val firstDown = awaitFirstDown(requireUnconsumed = false)
-                    var pointersDown = 1
-
-                    val now = System.currentTimeMillis()
-                    val isDoubleTap = (now - lastDoubleTapTime) < 300L
-                    lastDoubleTapTime = now
-
-                    if (isDoubleTap) {
-                        scale = if (scale > 1.5f) 1f else 2.5f
-                        offset = Offset.Zero
-                        firstDown.consume()
-                        return@awaitEachGesture
-                    }
-
-                    do {
-                        val event = awaitPointerEvent()
-                        pointersDown = event.changes.count { it.pressed }
-
-                        if (pointersDown >= 2) {
-                            val zoomFactor = event.calculateZoom()
-                            val pan = event.calculatePan()
-
-                            val newScale = (scale * zoomFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
-                            scale = newScale
-
-                            if (newScale > 1f) {
-                                offset = Offset(
-                                    x = offset.x + pan.x,
-                                    y = offset.y + pan.y,
-                                )
-                            } else {
-                                offset = Offset.Zero
-                            }
-                            event.changes.forEach { it.consume() }
-                        } else if (pointersDown == 1 && scale > 1f) {
-                            val pan = event.calculatePan()
-                            offset = Offset(
-                                x = offset.x + pan.x,
-                                y = offset.y + pan.y,
-                            )
-                            event.changes.forEach { it.consume() }
+                detectTapGestures(
+                    onTap = { onTap() },
+                    onDoubleTap = {
+                        if (scale > 1.5f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = 2.5f
                         }
-                    } while (pointersDown > 0 &&
-                        event.changes.any { it.pressed })
-
-                    if (scale < MIN_ZOOM + 0.05f) {
-                        scale = MIN_ZOOM
-                        offset = Offset.Zero
+                    },
+                )
+            }
+            .pointerInput(item.indexId) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    if (zoom != 1f || scale > 1.05f) {
+                        val newScale = (scale * zoom).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                        scale = newScale
+                        offset = if (newScale > 1.05f) {
+                            Offset(offset.x + pan.x, offset.y + pan.y)
+                        } else {
+                            Offset.Zero
+                        }
                     }
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        AsyncImage(
-            model = ImageRequest.Builder(LocalContext.current)
-                .data(imageSource)
-                .crossfade(true)
-                .build(),
-            contentDescription = item.displayName,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                    translationX = offset.x
-                    translationY = offset.y
-                }
-                .then(sharedModifier),
-            onState = { imageState = it },
-        )
+        if (imageSource != null) {
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data(imageSource)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = item.displayName,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    }
+                    .then(sharedModifier),
+                onState = { imageState = it },
+            )
+        }
 
-        if (imageState is AsyncImagePainter.State.Error) {
+        val showError = (fileState is ViewerFileState.Error && (imageSource == null || imageState is AsyncImagePainter.State.Error)) ||
+            (imageState is AsyncImagePainter.State.Error && fileState is ViewerFileState.Ready) ||
+            (!item.hasCloudCopy && imageSource == null)
+
+        if (showError) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Icon(
                     imageVector = Icons.Filled.ImageNotSupported,
                     contentDescription = null,
-                    tint = Mist,
-                    modifier = Modifier.size(64.dp),
+                    tint = Color.White.copy(alpha = 0.6f),
+                    modifier = Modifier.size(56.dp),
                 )
                 Text(
-                    text = "Preview unavailable",
+                    text = (fileState as? ViewerFileState.Error)?.message ?: "Couldn't load photo",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Mist,
+                    color = Color.White.copy(alpha = 0.7f),
                 )
+                if (item.hasCloudCopy) {
+                    Button(onClick = onRetry) {
+                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Retry")
+                    }
+                }
             }
-        }
-
-        if (fileState is ViewerFileState.Loading && imageState !is AsyncImagePainter.State.Error) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 24.dp),
-            ) {
-                Text(
-                    text = "Loading full resolution…",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White.copy(alpha = 0.5f),
-                )
-            }
+        } else if (imageSource == null && (fileState is ViewerFileState.Loading || (item.hasCloudCopy && fileState is ViewerFileState.Idle))) {
+            CircularProgressIndicator(color = Color.White)
         }
     }
 }
-
-// ── In-App Video Player using Media3 ExoPlayer ─────────────────────────────
 
 @OptIn(UnstableApi::class)
 @Composable
 private fun VideoPlayerView(
     videoUri: Uri,
+    isCurrentPage: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     val exoPlayer = remember(videoUri) {
         ExoPlayer.Builder(context).build().apply {
             setMediaItem(Media3MediaItem.fromUri(videoUri))
             prepare()
-            playWhenReady = true
+            playWhenReady = isCurrentPage
         }
     }
 
-    DisposableEffect(exoPlayer) {
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage && exoPlayer.isPlaying) {
+            exoPlayer.pause()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                exoPlayer.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             exoPlayer.release()
         }
     }
@@ -455,99 +831,137 @@ private fun VideoPlayerView(
     )
 }
 
-// ── Video page with In-App Media3 Playback & Cloud Download ───────────────
-
 @Composable
 private fun VideoPage(
     item: VaultGalleryItem,
+    isCurrentPage: Boolean,
     fileState: ViewerFileState,
     onFetchRequested: () -> Unit,
+    onTap: () -> Unit,
 ) {
     var isPlayingInApp by remember(item.indexId) { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    val localVideoUri = remember(item.localUri) {
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage) {
+            isPlayingInApp = false
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                isPlayingInApp = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val localVideoUri = remember(item.localUri, item.devicePath) {
         when {
+            !item.devicePath.isNullOrBlank() && File(item.devicePath).exists() ->
+                Uri.fromFile(File(item.devicePath))
             item.localUri.startsWith("content://") -> Uri.parse(item.localUri)
             item.localUri.startsWith("file://") -> {
                 val f = File(item.localUri.removePrefix("file://"))
                 if (f.exists() && f.length() > 0) Uri.fromFile(f) else null
             }
-            item.localUri.isNotBlank() && File(item.localUri).exists() -> Uri.fromFile(File(item.localUri))
             else -> null
         }
     }
 
     val readyVideoUri = remember(fileState) {
         if (fileState is ViewerFileState.Ready) {
-            val f = File(fileState.localPath)
-            if (f.exists() && f.length() > 0) Uri.fromFile(f) else null
+            val p = fileState.localPath
+            if (p.startsWith("content://")) Uri.parse(p)
+            else {
+                val f = File(p)
+                if (f.exists() && f.length() > 0) Uri.fromFile(f) else null
+            }
         } else null
     }
 
     val playUri = readyVideoUri ?: localVideoUri
 
+    // Auto-start video once cloud download completes after user pressed play
+    LaunchedEffect(readyVideoUri) {
+        if (readyVideoUri != null && isCurrentPage) {
+            isPlayingInApp = true
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color.Black)
+            .clickable { onTap() },
         contentAlignment = Alignment.Center,
     ) {
         if (isPlayingInApp && playUri != null) {
             VideoPlayerView(
                 videoUri = playUri,
+                isCurrentPage = isCurrentPage,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
-            val thumbnailSource = remember(item.thumbnailPath, item.localUri) {
+            val thumbnailSource = remember(item.thumbnailPath, item.localUri, item.devicePath) {
                 when {
-                    !item.thumbnailPath.isNullOrEmpty() -> File(item.thumbnailPath)
+                    !item.thumbnailPath.isNullOrBlank() && File(item.thumbnailPath).exists() -> File(item.thumbnailPath)
+                    !item.devicePath.isNullOrBlank() && File(item.devicePath).exists() -> File(item.devicePath)
+                    item.localUri.startsWith("content://") -> Uri.parse(item.localUri)
                     item.localUri.startsWith("file://") -> File(item.localUri.removePrefix("file://"))
-                    else -> Uri.parse(item.localUri)
+                    else -> null
                 }
             }
 
-            AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(thumbnailSource)
-                    .crossfade(true)
-                    .build(),
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = 0.6f },
-            )
+            if (thumbnailSource != null) {
+                AsyncImage(
+                    model = ImageRequest.Builder(LocalContext.current)
+                        .data(thumbnailSource)
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = item.displayName,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = 0.72f },
+                )
+            }
 
             when {
                 fileState is ViewerFileState.Loading -> {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         CircularProgressIndicator(
-                            color = Signal,
+                            progress = { fileState.progress.coerceAtLeast(0.05f) },
+                            color = Color.White,
                             modifier = Modifier.size(56.dp),
                         )
-                        if (fileState.progress > 0f) {
-                            Text(
-                                text = "Downloading video... ${(fileState.progress * 100).toInt()}%",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White,
-                            )
-                        }
+                        val pct = (fileState.progress * 100).toInt()
+                        Text(
+                            text = if (pct > 0) "Downloading video… $pct%" else "Downloading video…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White,
+                        )
                     }
                 }
                 playUri != null -> {
-                    IconButton(
-                        onClick = { isPlayingInApp = true },
-                        modifier = Modifier.size(80.dp),
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.55f),
+                        modifier = Modifier.size(72.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.PlayArrow,
-                            contentDescription = "Play video",
-                            tint = Color.White,
-                            modifier = Modifier.size(80.dp),
-                        )
+                        IconButton(onClick = { isPlayingInApp = true }) {
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = "Play video",
+                                tint = Color.White,
+                                modifier = Modifier.size(44.dp),
+                            )
+                        }
                     }
                 }
                 fileState is ViewerFileState.Error -> {
@@ -558,18 +972,15 @@ private fun VideoPage(
                         Icon(
                             imageVector = Icons.Filled.ImageNotSupported,
                             contentDescription = null,
-                            tint = Mist,
+                            tint = Color.White.copy(alpha = 0.6f),
                             modifier = Modifier.size(56.dp),
                         )
                         Text(
                             text = fileState.message,
                             style = MaterialTheme.typography.bodySmall,
-                            color = Mist,
+                            color = Color.White.copy(alpha = 0.75f),
                         )
-                        Button(
-                            onClick = onFetchRequested,
-                            colors = ButtonDefaults.buttonColors(containerColor = Signal, contentColor = Color.White),
-                        ) {
+                        Button(onClick = onFetchRequested) {
                             Text("Retry Download")
                         }
                     }
@@ -579,112 +990,26 @@ private fun VideoPage(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        IconButton(
-                            onClick = onFetchRequested,
-                            modifier = Modifier.size(80.dp),
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.55f),
+                            modifier = Modifier.size(72.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.PlayArrow,
-                                contentDescription = "Download & Play Video",
-                                tint = Color.White,
-                                modifier = Modifier.size(80.dp),
-                            )
+                            IconButton(onClick = onFetchRequested) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = "Download & Play Video",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(44.dp),
+                                )
+                            }
                         }
                         Text(
-                            text = "Tap to download & play cloud video",
+                            text = "Tap to download & play (${item.sizeBytes.formatFileSize()})",
                             style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.8f),
+                            color = Color.White.copy(alpha = 0.85f),
                         )
                     }
-                }
-            }
-        }
-    }
-}
-
-// ── Bottom glass bar: metadata + Download button ───────────────────────────────
-
-private val dateFormatter = DateTimeFormatter
-    .ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
-    .withZone(ZoneId.systemDefault())
-
-@Composable
-private fun DetailBottomBar(
-    item: VaultGalleryItem,
-    viewerState: ViewerFileState,
-    onDownload: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val takenDate = remember(item.entity?.takenAt) {
-        val millis = item.entity?.takenAt ?: 0L
-        if (millis > 0) {
-            runCatching {
-                dateFormatter.format(Instant.ofEpochMilli(millis))
-            }.getOrDefault("—")
-        } else "—"
-    }
-
-    val statusBadgeText = remember(item.isBackedUp, item.localUri) {
-        val isLocalFileExisting = item.localUri.isNotBlank() && (item.localUri.startsWith("content://") || File(item.localUri.removePrefix("file://")).exists())
-        when {
-            item.isBackedUp && isLocalFileExisting -> "Backed Up • Local + Cloud"
-            item.isBackedUp -> "Cloud Only"
-            else -> "Local Only"
-        }
-    }
-
-    val canDownload = viewerState is ViewerFileState.Ready && item.entity != null
-    val isDownloading = viewerState is ViewerFileState.Loading
-
-    GlassBox(
-        shape = RoundedCornerShape(24.dp),
-        modifier = modifier,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = takenDate,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = Color.White,
-                )
-                Text(
-                    text = "${item.mimeType}  •  ${item.sizeBytes.formatFileSize()}",
-                    style = DataTextStyle,
-                    color = Mist,
-                )
-                Text(
-                    text = statusBadgeText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Signal,
-                )
-            }
-
-            IconButton(
-                onClick = onDownload,
-                enabled = canDownload,
-            ) {
-                if (isDownloading) {
-                    CircularProgressIndicator(
-                        color = Signal,
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp,
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Filled.Download,
-                        contentDescription = "Download to device gallery",
-                        tint = if (canDownload) Color.White else Mist,
-                    )
                 }
             }
         }

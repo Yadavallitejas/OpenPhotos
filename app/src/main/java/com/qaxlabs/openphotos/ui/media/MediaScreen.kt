@@ -10,8 +10,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -20,6 +18,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -35,21 +36,17 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qaxlabs.openphotos.ui.components.BackupStatusCard
-import com.qaxlabs.openphotos.ui.components.BottomNavCapsule
-import com.qaxlabs.openphotos.ui.components.GlassBox
 import com.qaxlabs.openphotos.ui.components.GlassCard
-import com.qaxlabs.openphotos.ui.components.NavDestination
-import com.qaxlabs.openphotos.ui.theme.Ink
-import com.qaxlabs.openphotos.ui.theme.Signal
 import com.qaxlabs.openphotos.ui.upload.UploadViewModel
 import com.qaxlabs.openphotos.ui.util.formatFileSize
 
 /**
- * Device media browser screen (FR-MEDIA-2 + FR-MEDIA-3 & §10.5).
+ * Device media picker screen for manual selective backup.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaScreen(
-    onNavigateDestination: (NavDestination) -> Unit,
+    onBack: () -> Unit,
     onNavigateToUpload: () -> Unit,
     vm: MediaViewModel = hiltViewModel(),
     uploadVm: UploadViewModel = hiltViewModel(),
@@ -59,8 +56,8 @@ fun MediaScreen(
     val mediaItems by vm.mediaItems.collectAsStateWithLifecycle()
     val isLoading by vm.isLoading.collectAsStateWithLifecycle()
     val selectedIds by vm.selectedIds.collectAsStateWithLifecycle()
-
     val activeSession by uploadVm.activeSession.collectAsStateWithLifecycle()
+    val activeUploadProgress by uploadVm.activeUploadProgress.collectAsStateWithLifecycle()
 
     val requiredPermissions = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -91,12 +88,9 @@ fun MediaScreen(
         hasPermissionBeenRequested = true
         val granted = results.values.any { it }
         hasPermission = granted
-        if (granted) {
-            vm.loadMedia()
-        }
+        if (granted) vm.loadMedia()
     }
 
-    // Automatically re-check permission when returning from System Settings or Picker
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -104,9 +98,7 @@ fun MediaScreen(
                     ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
                 }
                 hasPermission = granted
-                if (granted) {
-                    vm.loadMedia()
-                }
+                if (granted) vm.loadMedia()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -123,177 +115,167 @@ fun MediaScreen(
     }
     val isPermanentlyDenied = hasPermissionBeenRequested && !hasPermission && !shouldShowRationale
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .windowInsetsPadding(WindowInsets.systemBars),
-    ) {
-        if (!hasPermission) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                GlassCard(modifier = Modifier.padding(24.dp)) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            text = "Photo & Video Access Needed",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = "OpenPhotos requires permission to access your device photos and videos to back them up securely to Telegram.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(20.dp))
-                        if (isPermanentlyDenied) {
-                            Button(
-                                onClick = {
-                                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                        data = Uri.fromParts("package", context.packageName, null)
-                                    }
-                                    context.startActivity(intent)
-                                },
-                                shape = MaterialTheme.shapes.extraLarge,
-                                colors = ButtonDefaults.buttonColors(containerColor = Signal),
-                                modifier = Modifier.fillMaxWidth().height(52.dp),
-                            ) {
-                                Text("Open System Settings", color = Ink, fontWeight = FontWeight.Bold)
-                            }
-                        } else {
-                            Button(
-                                onClick = { permissionLauncher.launch(requiredPermissions) },
-                                shape = MaterialTheme.shapes.extraLarge,
-                                colors = ButtonDefaults.buttonColors(containerColor = Signal),
-                                modifier = Modifier.fillMaxWidth().height(52.dp),
-                            ) {
-                                Text("Grant Permission", color = Ink, fontWeight = FontWeight.Bold)
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("Select device media", fontWeight = FontWeight.Medium) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    if (mediaItems.isNotEmpty()) {
+                        IconButton(onClick = {
+                            if (selectedIds.size == mediaItems.size) vm.clearSelection()
+                            else vm.selectAll()
+                        }) {
+                            Icon(Icons.Filled.SelectAll, contentDescription = "Select all")
+                        }
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .background(MaterialTheme.colorScheme.background),
+        ) {
+            if (!hasPermission) {
+                Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    GlassCard {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(
+                                text = "Photo & Video Access Needed",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "OpenPhotos requires permission to access your device photos and videos to back them up securely to Telegram.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            if (isPermanentlyDenied) {
+                                Button(
+                                    onClick = {
+                                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                            data = Uri.fromParts("package", context.packageName, null)
+                                        }
+                                        context.startActivity(intent)
+                                    },
+                                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                                ) {
+                                    Text("Open System Settings")
+                                }
+                            } else {
+                                Button(
+                                    onClick = { permissionLauncher.launch(requiredPermissions) },
+                                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                                ) {
+                                    Text("Grant Permission")
+                                }
                             }
                         }
                     }
                 }
-            }
-        } else if (isLoading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-            }
-        } else {
-            val hasAnySelection = selectedIds.isNotEmpty()
+            } else if (isLoading) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                }
+            } else {
+                val hasAnySelection = selectedIds.isNotEmpty()
 
-            Column(modifier = Modifier.fillMaxSize()) {
-                // Compact Backup Status Card
-                if (activeSession != null && activeSession!!.status in listOf("ACTIVE", "PAUSED")) {
-                    BackupStatusCard(
-                        session = activeSession!!,
-                        onPause = { uploadVm.pauseBackup() },
-                        onResume = { uploadVm.resumeBackup() },
-                        onOpenDetails = onNavigateToUpload,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    )
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (activeSession != null && activeSession!!.status in listOf("ACTIVE", "PAUSED")) {
+                        BackupStatusCard(
+                            session = activeSession!!,
+                            currentFileName = activeUploadProgress?.filename,
+                            currentBytesUploaded = activeUploadProgress?.bytesUploaded ?: 0L,
+                            currentTotalBytes = activeUploadProgress?.totalBytes ?: 0L,
+                            onPause = { uploadVm.pauseBackup() },
+                            onResume = { uploadVm.resumeBackup() },
+                            onOpenDetails = onNavigateToUpload,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
+
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(4),
+                        contentPadding = PaddingValues(start = 2.dp, top = 2.dp, end = 2.dp, bottom = 96.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        items(mediaItems, key = { it.id }) { item ->
+                            MediaGridItem(
+                                item = item,
+                                isSelected = item.id in selectedIds,
+                                hasAnySelection = hasAnySelection,
+                                onToggle = { vm.toggleSelection(item.id) },
+                            )
+                        }
+                    }
                 }
 
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(
-                        start = 2.dp,
-                        top = 2.dp,
-                        end = 2.dp,
-                        bottom = 90.dp,
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    items(mediaItems, key = { it.id }) { item ->
-                        MediaGridItem(
-                            item = item,
-                            isSelected = item.id in selectedIds,
-                            hasAnySelection = hasAnySelection,
-                            onToggle = { vm.toggleSelection(item.id) },
+                if (mediaItems.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "No photos or videos found on device",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
-            }
 
-            if (mediaItems.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
+                AnimatedVisibility(
+                    visible = hasAnySelection,
+                    enter = slideInVertically(animationSpec = tween(200), initialOffsetY = { it }),
+                    exit = slideOutVertically(animationSpec = tween(150), targetOffsetY = { it }),
+                    modifier = Modifier.align(Alignment.BottomCenter),
                 ) {
-                    Text(
-                        text = "No photos or videos found",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            // Selection capsule (FR-MEDIA-3)
-            AnimatedVisibility(
-                visible = hasAnySelection,
-                enter = slideInVertically(animationSpec = tween(200), initialOffsetY = { it }),
-                exit = slideOutVertically(animationSpec = tween(150), targetOffsetY = { it }),
-                modifier = Modifier.align(Alignment.BottomCenter),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 16.dp),
-                ) {
-                    GlassBox(
-                        shape = RoundedCornerShape(32.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        tonalElevation = 6.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
                     ) {
                         Row(
                             modifier = Modifier
-                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
                                 .fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column {
                                 Text(
                                     text = "${vm.selectionCount} item${if (vm.selectionCount != 1) "s" else ""}",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = Ink,
-                                    fontWeight = FontWeight.Medium,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
                                     text = vm.selectionSizeBytes.formatFileSize(),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Ink.copy(alpha = 0.65f),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
 
                             Spacer(Modifier.weight(1f))
 
-                            Button(
-                                onClick = {
-                                    uploadVm.startUserBackupSession(vm.selectedItems)
-                                    vm.clearSelection()
-                                },
-                                shape = MaterialTheme.shapes.extraLarge,
-                                colors = ButtonDefaults.buttonColors(containerColor = Signal),
-                            ) {
-                                Text("Back up", color = Ink, fontWeight = FontWeight.Medium)
+                            Button(onClick = onNavigateToUpload) {
+                                Text("Back up")
                             }
                         }
                     }
                 }
-            }
-
-            // Floating glass bottom nav capsule when no items are selected
-            AnimatedVisibility(
-                visible = !hasAnySelection,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier.align(Alignment.BottomCenter),
-            ) {
-                BottomNavCapsule(
-                    currentDestination = NavDestination.BACKUP,
-                    onNavigate = onNavigateDestination,
-                )
             }
         }
     }

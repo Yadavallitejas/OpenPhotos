@@ -65,4 +65,28 @@ class VaultIndexV2MigrationTest {
         assertEquals("idx_v1_001", parsedV2.files[0].id)
         assertNotNull(parsedV2.files[0].checksum)
     }
+
+    @Test
+    fun indexV2Entry_convertsToLegacyEntityWithResolvedId() {
+        val entryV2 = VaultIndexEntryV2(
+            id = "tg_100",
+            messageId = 999L,
+            filename = "sunset.jpg",
+            sizeBytes = 3_500_000L,
+            checksum = "sha256:abcdef",
+            takenAt = "2026-12-10T18:30:00Z",
+            uploadedAt = "2026-12-10T18:31:00Z",
+            mimeType = "image/jpeg",
+            localUri = "content://media/external/images/media/10",
+            chatId = -100888L,
+            thumbnailRemoteId = "thumb_999",
+            favorite = true,
+        )
+
+        val entity = entryV2.toLegacyEntity(defaultChatId = -100111L, resolvedId = "local_10")
+        assertEquals("local_10", entity.indexId)
+        assertEquals(999L, entity.telegramMessageId)
+        assertEquals(-100888L, entity.telegramChatId)
+        assertEquals("sunset.jpg", entity.displayName)
+    }
 }

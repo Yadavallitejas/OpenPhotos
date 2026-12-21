@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import com.qaxlabs.openphotos.BuildConfig
+import com.qaxlabs.openphotos.data.db.UnifiedMediaDao
 import com.qaxlabs.openphotos.data.db.UploadedItemDao
 import com.qaxlabs.openphotos.data.di.ApplicationScope
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -74,7 +75,10 @@ class TelegramAuthRepository @Inject constructor(
     private val indexRepository: IndexRepository,
     private val vaultChannelRepository: VaultChannelRepository,
     private val dao: UploadedItemDao,
+    private val unifiedMediaDao: UnifiedMediaDao,
     private val uploadRepository: UploadRepository,
+    private val backupPreferences: BackupPreferences,
+    private val workScheduler: WorkScheduler,
     @ApplicationContext private val context: Context,
     @ApplicationScope private val scope: CoroutineScope,
 ) {
@@ -181,6 +185,9 @@ class TelegramAuthRepository @Inject constructor(
 
                     vaultChannelRepository.getOrCreateVaultChannel()
                     indexRepository.syncFromRemote()
+                    if (backupPreferences.isAutoBackupEnabled()) {
+                        runCatching { workScheduler.schedule() }
+                    }
                 }
             }
 
@@ -348,6 +355,7 @@ class TelegramAuthRepository @Inject constructor(
         } finally {
             uploadRepository.clearQueue()
             dao.clearAll()
+            unifiedMediaDao.clearAll()
             vaultChannelRepository.clearCachedChannelId()
             secureStore.clear()
 

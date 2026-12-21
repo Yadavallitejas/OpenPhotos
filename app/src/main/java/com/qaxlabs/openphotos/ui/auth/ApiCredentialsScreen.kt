@@ -28,6 +28,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.qaxlabs.openphotos.data.AuthState
 import com.qaxlabs.openphotos.ui.components.GlassCard
+import com.qaxlabs.openphotos.ui.components.OpenPhotosTopBarBrand
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 /**
@@ -63,6 +64,11 @@ fun ApiCredentialsScreen(vm: AuthViewModel) {
                 .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            OpenPhotosTopBarBrand(
+                markSize = 34.dp,
+                wordmarkStyle = MaterialTheme.typography.headlineSmall,
+            )
+            Spacer(Modifier.height(20.dp))
             GlassCard {
                 // ── Headline ──────────────────────────────────────────────
                 Text(

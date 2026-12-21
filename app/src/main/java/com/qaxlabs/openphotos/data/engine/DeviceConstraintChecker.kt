@@ -38,6 +38,17 @@ class DeviceConstraintChecker @Inject constructor(
     }
 
     /**
+     * Checks if any internet-capable network is connected (used for manual user-triggered backups).
+     */
+    fun isAnyInternetConnected(): Boolean {
+        val connectivityManager =
+            context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val activeNetwork = connectivityManager.activeNetwork ?: return false
+        val caps = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /**
      * Checks battery status and power save mode according to user preference.
      */
     suspend fun isBatteryAllowed(): Boolean {

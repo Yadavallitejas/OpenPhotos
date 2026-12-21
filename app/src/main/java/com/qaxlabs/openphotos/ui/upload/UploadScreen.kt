@@ -1,6 +1,5 @@
 package com.qaxlabs.openphotos.ui.upload
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -11,9 +10,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.HourglassBottom
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Warning
@@ -31,32 +34,14 @@ import coil3.compose.AsyncImage
 import com.qaxlabs.openphotos.data.FloodWaitState
 import com.qaxlabs.openphotos.data.UploadQueueItem
 import com.qaxlabs.openphotos.data.UploadState
-import com.qaxlabs.openphotos.ui.theme.Aurora
-import com.qaxlabs.openphotos.ui.theme.Ember
-import com.qaxlabs.openphotos.ui.theme.Mist
-import com.qaxlabs.openphotos.ui.theme.Signal
+import com.qaxlabs.openphotos.data.db.BackupTaskEntity
+import com.qaxlabs.openphotos.data.engine.ActiveUploadProgress
 import com.qaxlabs.openphotos.ui.util.formatFileSize
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlin.math.ceil
 
-/**
- * Upload progress screen (FR-UPLOAD-3).
- *
- * Shows the full upload queue with a per-row state chip for each item:
- *   Queued      → clock icon + "Queued" (Mist)
- *   Uploading   → animated LinearProgressIndicator (Signal)
- *   Done        → Aurora checkmark + "Backed up"
- *   Failed      → Ember dot + error reason
- *   Oversized   → Ember badge + "Too large (>2 GB)"
- *
- * Back navigation is blocked while any upload is active to prevent the user
- * from accidentally abandoning an in-progress transfer.
- *
- * [onDone] is invoked when all uploads complete and the user taps "Done".
- */
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UploadScreen(
     onDone: () -> Unit,
@@ -66,177 +51,246 @@ fun UploadScreen(
     val queue by vm.queue.collectAsStateWithLifecycle()
     val floodWaitState by vm.floodWaitState.collectAsStateWithLifecycle()
     val activeSession by vm.activeSession.collectAsStateWithLifecycle()
+    val latestSession by vm.latestSession.collectAsStateWithLifecycle()
     val adaptiveFloodWait by vm.adaptiveFloodWaitState.collectAsStateWithLifecycle()
+    val persistentTasks by vm.persistentTasks.collectAsStateWithLifecycle()
+    val activeUploadProgress by vm.activeUploadProgress.collectAsStateWithLifecycle()
+    val displaySession = activeSession ?: latestSession
 
     val effectiveFloodWait = if (floodWaitState is FloodWaitState.Waiting) floodWaitState else adaptiveFloodWait
 
-    val doneCount      = remember(queue) { queue.count { it.state is UploadState.Done } }
-    val totalCount     = remember(queue) { queue.size }
-    val isAllFinished  = remember(queue) {
+    val doneCount = remember(queue) { queue.count { it.state is UploadState.Done } }
+    val totalCount = remember(queue) { queue.size }
+    val isAllFinished = remember(queue) {
         queue.isNotEmpty() && queue.none { it.state is UploadState.Queued || it.state is UploadState.Uploading }
     }
 
-    val persistentTasks by vm.persistentTasks.collectAsStateWithLifecycle()
+    val effectiveDoneCount = displaySession?.completedItems ?: doneCount
+    val effectiveTotalCount = displaySession?.totalItems ?: totalCount
+    val effectiveIsFinished = if (displaySession != null) {
+        displaySession.status == "COMPLETED" || displaySession.status == "CANCELLED"
+    } else isAllFinished
 
-    val effectiveDoneCount = if (persistentTasks.isNotEmpty()) persistentTasks.count { it.state == "COMPLETED" } else doneCount
-    val effectiveTotalCount = if (persistentTasks.isNotEmpty()) persistentTasks.size else totalCount
-    val effectiveIsFinished = if (persistentTasks.isNotEmpty()) persistentTasks.all { it.state == "COMPLETED" || it.state == "FAILED" || it.state == "CANCELLED" } else isAllFinished
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .windowInsetsPadding(WindowInsets.systemBars),
-    ) {
-        // ── Flood-wait banner (FR-BACKUP-STATUS-2) ────────────────────────────
-        FloodWaitBanner(effectiveFloodWait)
-
-        // ── Active Session Controls Banner ────────────────────────────────────
-        if (activeSession != null) {
-            val session = activeSession!!
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(12.dp).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = {
                     Column {
-                        Text(
-                            text = "${session.sessionType} Backup Session",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "Status: ${session.status} (${session.completedItems} / ${session.totalItems} items)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Mist
-                        )
+                        Text("Backing up to Telegram Vault", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        if (effectiveTotalCount > 0) {
+                            Text(
+                                text = "$effectiveDoneCount of $effectiveTotalCount completed",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    if (effectiveIsFinished && effectiveTotalCount > 0) {
+                        TextButton(onClick = {
+                            vm.clearQueue()
+                            onDone()
+                        }) {
+                            Text("Done")
+                        }
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .background(MaterialTheme.colorScheme.background),
+        ) {
+            FloodWaitBanner(effectiveFloodWait)
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (session.status == "ACTIVE") {
-                            IconButton(onClick = { vm.pauseBackup() }) {
-                                Icon(imageVector = Icons.Filled.HourglassBottom, contentDescription = "Pause")
+            if (displaySession != null) {
+                val session = displaySession
+                val failedInSession = persistentTasks.count { it.state == "FAILED" || it.state == "ACCOUNT_RESTRICTED" }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when {
+                                    session.status == "PAUSED" -> "Backup Paused"
+                                    session.status == "ACTIVE" -> "Active Backup Session"
+                                    failedInSession > 0 -> "Backup Finished ($failedInSession failed)"
+                                    else -> "Backup Completed"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "${session.completedItems} / ${session.totalItems} items • ${session.uploadedBytes.formatFileSize()} / ${session.totalBytes.formatFileSize()}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Row {
+                            if (session.status == "ACTIVE") {
+                                IconButton(onClick = { vm.pauseBackup() }) {
+                                    Icon(Icons.Filled.Pause, contentDescription = "Pause")
+                                }
+                            } else if (session.status == "PAUSED") {
+                                IconButton(onClick = { vm.resumeBackup() }) {
+                                    Icon(Icons.Filled.PlayArrow, contentDescription = "Resume")
+                                }
                             }
-                        } else if (session.status == "PAUSED") {
-                            IconButton(onClick = { vm.resumeBackup() }) {
-                                Icon(imageVector = Icons.Filled.Refresh, contentDescription = "Resume")
+                            if (session.status in listOf("ACTIVE", "PAUSED")) {
+                                IconButton(onClick = { vm.cancelBackup() }) {
+                                    Icon(Icons.Filled.Close, contentDescription = "Cancel", tint = MaterialTheme.colorScheme.error)
+                                }
                             }
                         }
-                        IconButton(onClick = { vm.cancelBackup() }) {
-                            Icon(imageVector = Icons.Filled.Warning, contentDescription = "Cancel", tint = Ember)
+                    }
+                }
+            }
+
+            if (!effectiveIsFinished && effectiveTotalCount > 0) {
+                LinearProgressIndicator(
+                    progress = { effectiveDoneCount.toFloat() / effectiveTotalCount.coerceAtLeast(1) },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            if (persistentTasks.isEmpty() && queue.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CloudDone,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(48.dp),
+                        )
+                        Text(
+                            text = "No active uploads",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Select photos or enable Auto-Backup to queue uploads.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    if (persistentTasks.isNotEmpty()) {
+                        items(persistentTasks, key = { it.taskId }) { task ->
+                            PersistentTaskRow(
+                                task = task,
+                                activeProgress = if (activeUploadProgress?.mediaId == task.mediaId) activeUploadProgress else null,
+                                onRetry = { vm.retryUpload(task.taskId) },
+                            )
+                        }
+                    } else {
+                        items(queue, key = { it.id }) { item ->
+                            UploadItemRow(
+                                item = item,
+                                onRetry = { vm.retryUpload(item.id) },
+                            )
                         }
                     }
                 }
             }
         }
-
-        // ── Header ────────────────────────────────────────────────────────────
-        UploadHeader(
-            doneCount     = effectiveDoneCount,
-            totalCount    = effectiveTotalCount,
-            isAllFinished = effectiveIsFinished,
-            onDone        = {
-                vm.clearQueue()
-                onDone()
-            },
-            onBack        = onBack,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
-        )
-
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
-
-        // ── Per-file list ─────────────────────────────────────────────────────
-        LazyColumn(
-            contentPadding        = PaddingValues(vertical = 8.dp),
-            verticalArrangement   = Arrangement.spacedBy(2.dp),
-            modifier              = Modifier.fillMaxSize(),
-        ) {
-            items(queue, key = { it.id }) { item ->
-                UploadItemRow(
-                    item = item,
-                    onRetry = { vm.retryUpload(item.id) },
-                )
-            }
-        }
     }
 }
 
-// ── Header ────────────────────────────────────────────────────────────────────
-
 @Composable
-private fun UploadHeader(
-    doneCount: Int,
-    totalCount: Int,
-    isAllFinished: Boolean,
-    onDone: () -> Unit,
-    onBack: () -> Unit,
-    modifier: Modifier = Modifier,
+private fun PersistentTaskRow(
+    task: BackupTaskEntity,
+    activeProgress: ActiveUploadProgress?,
+    onRetry: () -> Unit,
 ) {
-    Column(modifier = modifier) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            IconButton(onClick = onBack, modifier = Modifier.padding(end = 8.dp)) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
-            }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = activeProgress?.filename ?: task.mediaId,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "${task.totalBytes.formatFileSize()} • ${task.state}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text  = "Backing up to Saved Messages",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
+            if (task.state == "UPLOADING" && activeProgress != null) {
+                Spacer(Modifier.height(4.dp))
+                LinearProgressIndicator(
+                    progress = { activeProgress.fraction },
+                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
+                    color = MaterialTheme.colorScheme.primary,
                 )
-                Spacer(Modifier.height(2.dp))
                 Text(
-                    text  = "$doneCount of $totalCount backed up",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "${activeProgress.bytesUploaded.formatFileSize()} / ${activeProgress.totalBytes.formatFileSize()}",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
 
-            if (isAllFinished) {
-                Button(
-                    onClick  = onDone,
-                    shape    = MaterialTheme.shapes.extraLarge,
-                    colors   = ButtonDefaults.buttonColors(containerColor = Signal),
-                ) {
-                    Text("Done", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Medium)
-                }
-            } else {
-                // Indeterminate indicator while uploads are active
-                CircularProgressIndicator(
-                    modifier    = Modifier.size(24.dp),
-                    color       = Signal,
-                    trackColor  = MaterialTheme.colorScheme.surface,
-                    strokeWidth = 2.dp,
+            if (task.state == "FAILED" && !task.lastError.isNullOrBlank()) {
+                Text(
+                    text = task.lastError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
 
-        // Overall progress bar
-        if (!isAllFinished && totalCount > 0) {
-            Spacer(Modifier.height(10.dp))
-            LinearProgressIndicator(
-                progress  = { doneCount.toFloat() / totalCount },
-                color     = Signal,
-                trackColor = MaterialTheme.colorScheme.surface,
-                modifier  = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
-            )
+        Spacer(Modifier.width(10.dp))
+
+        when (task.state) {
+            "COMPLETED" -> Icon(Icons.Filled.CheckCircle, contentDescription = "Done", tint = MaterialTheme.colorScheme.secondary)
+            "UPLOADING" -> CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+            "FAILED", "ACCOUNT_RESTRICTED" -> {
+                IconButton(onClick = onRetry) {
+                    Icon(Icons.Filled.Refresh, contentDescription = "Retry", tint = MaterialTheme.colorScheme.error)
+                }
+            }
+            "FLOOD_WAIT" -> Icon(Icons.Filled.HourglassBottom, contentDescription = "Rate limited", tint = MaterialTheme.colorScheme.error)
+            else -> Icon(Icons.Filled.Schedule, contentDescription = "Queued", tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
-
-// ── Per-item row ──────────────────────────────────────────────────────────────
 
 @Composable
 private fun UploadItemRow(
@@ -249,199 +303,101 @@ private fun UploadItemRow(
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Thumbnail
         AsyncImage(
-            model              = item.mediaItem.uri,
+            model = item.mediaItem.uri,
             contentDescription = item.mediaItem.displayName,
-            modifier           = Modifier
-                .size(52.dp)
-                .clip(RoundedCornerShape(8.dp)),
+            modifier = Modifier.size(52.dp).clip(RoundedCornerShape(8.dp)),
         )
-
         Spacer(Modifier.width(12.dp))
-
-        // Filename + size + error message
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text      = item.mediaItem.displayName,
-                style     = MaterialTheme.typography.bodyMedium,
-                color     = MaterialTheme.colorScheme.onSurface,
-                maxLines  = 1,
-                overflow  = TextOverflow.Ellipsis,
+                text = item.mediaItem.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text  = item.mediaItem.sizeBytes.formatFileSize(),
+                text = item.mediaItem.sizeBytes.formatFileSize(),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-
-            // Progress bar — only visible while uploading
             if (item.state is UploadState.Uploading) {
-                Spacer(Modifier.height(4.dp))
                 val uploading = item.state as UploadState.Uploading
+                Spacer(Modifier.height(4.dp))
                 if (uploading.isIndeterminate) {
-                    LinearProgressIndicator(
-                        color     = Signal,
-                        trackColor = MaterialTheme.colorScheme.surface,
-                        modifier  = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                    )
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp))
                 } else {
                     LinearProgressIndicator(
-                        progress  = { uploading.fraction },
-                        color     = Signal,
-                        trackColor = MaterialTheme.colorScheme.surface,
-                        modifier  = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                    )
-                    Text(
-                        text  = "${uploading.uploadedBytes.formatFileSize()} / ${uploading.totalBytes.formatFileSize()}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Mist,
+                        progress = { uploading.fraction },
+                        modifier = Modifier.fillMaxWidth().height(3.dp),
                     )
                 }
             }
-
-            // Error details — visible if failed
             if (item.state is UploadState.Failed) {
-                Spacer(Modifier.height(2.dp))
                 Text(
-                    text  = (item.state as UploadState.Failed).reason,
+                    text = (item.state as UploadState.Failed).reason,
                     style = MaterialTheme.typography.labelSmall,
-                    color = Ember,
+                    color = MaterialTheme.colorScheme.error,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-
         Spacer(Modifier.width(8.dp))
-
-        // State chip / retry action
-        UploadStateChip(state = item.state, onRetry = onRetry)
-    }
-}
-
-@Composable
-private fun UploadStateChip(
-    state: UploadState,
-    onRetry: () -> Unit,
-) {
-    when (state) {
-        is UploadState.Queued -> {
-            Icon(
-                imageVector        = Icons.Filled.Schedule,
-                contentDescription = "Queued",
-                tint               = Mist,
-                modifier           = Modifier.size(20.dp),
-            )
-        }
-        is UploadState.Uploading -> {
-            // Progress is shown inline; chip is a small "uploading" dot
-            Box(
-                modifier = Modifier
-                    .size(10.dp)
-                    .clip(CircleShape)
-                    .background(Signal),
-            )
-        }
-        is UploadState.Done -> {
-            Icon(
-                imageVector        = Icons.Filled.CheckCircle,
-                contentDescription = "Done",
-                tint               = Aurora,
-                modifier           = Modifier.size(22.dp),
-            )
-        }
-        is UploadState.Failed -> {
-            IconButton(
-                onClick = onRetry,
-                modifier = Modifier.size(32.dp),
-            ) {
-                Icon(
-                    imageVector        = Icons.Filled.Refresh,
-                    contentDescription = "Retry upload",
-                    tint               = Ember,
-                    modifier           = Modifier.size(22.dp),
-                )
+        when (item.state) {
+            is UploadState.Queued -> Icon(Icons.Filled.Schedule, contentDescription = "Queued", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            is UploadState.Uploading -> Box(Modifier.size(10.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary))
+            is UploadState.Done -> Icon(Icons.Filled.CheckCircle, contentDescription = "Done", tint = MaterialTheme.colorScheme.secondary)
+            is UploadState.Failed -> IconButton(onClick = onRetry) {
+                Icon(Icons.Filled.Refresh, contentDescription = "Retry", tint = MaterialTheme.colorScheme.error)
             }
-        }
-        is UploadState.Oversized -> {
-            Icon(
-                imageVector        = Icons.Filled.Warning,
-                contentDescription = "Too large",
-                tint               = Ember,
-                modifier           = Modifier.size(22.dp),
-            )
+            is UploadState.Oversized -> Icon(Icons.Filled.Warning, contentDescription = "Too large", tint = MaterialTheme.colorScheme.error)
         }
     }
 }
 
-// ── Flood-wait banner ─────────────────────────────────────────────────────────
-
-/**
- * Dismissible banner that appears when [FloodWaitState.Waiting] is active
- * (FR-BACKUP-STATUS-2). Shows a live countdown in minutes so the user knows
- * when uploads will resume automatically.
- *
- * Slides in/out via [AnimatedVisibility] to avoid jarring layout jumps.
- */
 @Composable
 private fun FloodWaitBanner(state: FloodWaitState) {
     AnimatedVisibility(
         visible = state is FloodWaitState.Waiting,
-        enter   = expandVertically(),
-        exit    = shrinkVertically(),
+        enter = expandVertically(),
+        exit = shrinkVertically(),
     ) {
         if (state is FloodWaitState.Waiting) {
-            // Live countdown: recomputes every second until resumesAt is past.
-            val remainingMins by produceState(initialValue = 0L, state) {
+            val remainingSecs by produceState(initialValue = 0L, state) {
                 while (isActive) {
-                    val remainingSecs = (state.resumesAt - System.currentTimeMillis()) / 1_000L
-                    value = ceil(remainingSecs / 60.0).toLong().coerceAtLeast(0L)
-                    if (value == 0L) break
+                    val secs = ((state.resumesAt - System.currentTimeMillis()) / 1_000L).coerceAtLeast(0L)
+                    value = secs
+                    if (secs == 0L) break
                     delay(1_000L)
                 }
             }
-
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Ember.copy(alpha = 0.12f))
+                    .background(MaterialTheme.colorScheme.errorContainer)
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Icon(
-                    imageVector        = Icons.Filled.HourglassBottom,
-                    contentDescription = "Paused",
-                    tint               = Ember,
-                    modifier           = Modifier.size(18.dp),
-                )
+                Icon(Icons.Filled.HourglassBottom, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer)
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text  = "Upload paused — Telegram rate limit",
+                        text = "Upload paused — Telegram rate limit",
                         style = MaterialTheme.typography.labelMedium,
-                        color = Ember,
-                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        fontWeight = FontWeight.SemiBold,
                     )
-                    if (remainingMins > 0L) {
-                        Text(
-                            text  = "Resuming in ~$remainingMins min",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Ember.copy(alpha = 0.7f),
-                        )
-                    } else {
-                        Text(
-                            text  = "Resuming shortly…",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Ember.copy(alpha = 0.7f),
-                        )
+                    val resumeText = when {
+                        remainingSecs >= 60L -> "Auto-resuming in ~${ceil(remainingSecs / 60.0).toLong()} min"
+                        remainingSecs > 0L -> "Auto-resuming in ${remainingSecs}s"
+                        else -> "Auto-resuming shortly…"
                     }
+                    Text(
+                        text = resumeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f),
+                    )
                 }
             }
         }

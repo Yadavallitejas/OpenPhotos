@@ -4,7 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.qaxlabs.openphotos.data.SecureStore
 import com.qaxlabs.openphotos.data.TelegramAuthRepository
-import com.qaxlabs.openphotos.data.db.UploadedItemDao
+import com.qaxlabs.openphotos.data.db.UnifiedMediaDao
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -25,7 +25,7 @@ import javax.inject.Inject
 class SettingsViewModel @Inject constructor(
     private val secureStore: SecureStore,
     private val authRepository: TelegramAuthRepository,
-    private val dao: UploadedItemDao,
+    private val unifiedMediaDao: UnifiedMediaDao,
 ) : ViewModel() {
 
     /** Stored Telegram api_id (masked in UI). */
@@ -44,16 +44,16 @@ class SettingsViewModel @Inject constructor(
             initialValue = null,
         )
 
-    /** Total items backed up in Room cache (FR-SETTINGS-3). */
-    val backedUpCount: StateFlow<Int> = dao.countFlow()
+    /** Total items backed up in Telegram Vault. */
+    val backedUpCount: StateFlow<Int> = unifiedMediaDao.observeBackedUpCount()
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = 0,
         )
 
-    /** Total storage bytes used in Saved Messages (FR-SETTINGS-3). */
-    val totalSizeBytes: StateFlow<Long> = dao.totalSizeBytesFlow()
+    /** Total storage bytes used in Telegram Vault. */
+    val totalSizeBytes: StateFlow<Long> = unifiedMediaDao.observeBackedUpBytes()
         .map { it ?: 0L }
         .stateIn(
             scope = viewModelScope,

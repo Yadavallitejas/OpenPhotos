@@ -66,11 +66,16 @@ class VaultChannelRepository @Inject constructor(
      * the cached value immediately.
      */
     suspend fun getOrCreateVaultChannel(): Long = resolveMutex.withLock {
-        // 1. Fast path: cached across launches in SecureStore.
+        // 1. Fast path: cached across launches in SecureStore — verify it is still valid & accessible.
         val cached = secureStore.getVaultChannelId()
         if (cached != null) {
-            Log.d(TAG, "Vault channel ID from cache: $cached")
-            return@withLock cached
+            if (verifyVaultChannelWritable(cached)) {
+                Log.d(TAG, "Vault channel ID verified from cache: $cached")
+                return@withLock cached
+            } else {
+                Log.w(TAG, "Cached vault channel $cached is invalid or unwritable; clearing cache and re-scanning.")
+                secureStore.clearVaultChannelId()
+            }
         }
 
         // 2. Scan the loaded chat list for an existing matching channel.
@@ -86,6 +91,36 @@ class VaultChannelRepository @Inject constructor(
         secureStore.setVaultChannelId(created)
         Log.i(TAG, "Created new vault channel: $created")
         return@withLock created
+    }
+
+    /**
+     * Verifies that [chatId] exists in TDLib, is a channel, and the user has permission to post.
+     */
+    private suspend fun verifyVaultChannelWritable(chatId: Long): Boolean {
+        val chatResult = runCatching {
+            client.send(TdApi.GetChat(chatId)) as TdApi.Chat
+        }
+
+        var chat = chatResult.getOrNull()
+        if (chat == null) {
+            val ex = chatResult.exceptionOrNull()
+            if (ex is TelegramException && (ex.code == 400 || ex.code == 404)) {
+                return false
+            }
+            runCatching { client.send(TdApi.LoadChats(TdApi.ChatListMain(), CHAT_PAGE_SIZE)) }
+            chat = runCatching { client.send(TdApi.GetChat(chatId)) as TdApi.Chat }.getOrNull()
+            if (chat == null) return false
+        }
+
+        val type = chat.type as? TdApi.ChatTypeSupergroup ?: return false
+        if (!type.isChannel) return false
+
+        val supergroup = runCatching {
+            client.send(TdApi.GetSupergroup(type.supergroupId)) as TdApi.Supergroup
+        }.getOrNull() ?: return true
+
+        val status = supergroup.status
+        return status !is TdApi.ChatMemberStatusLeft && status !is TdApi.ChatMemberStatusBanned
     }
 
     /**

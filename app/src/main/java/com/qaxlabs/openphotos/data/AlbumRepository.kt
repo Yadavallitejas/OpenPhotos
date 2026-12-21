@@ -21,6 +21,9 @@ class AlbumRepository @Inject constructor(
      */
     val allAlbums: Flow<List<AlbumEntity>> = albumDao.observeAllAlbums()
 
+    fun observeItemCountForAlbum(albumId: String): Flow<Int> =
+        albumDao.observeItemCountForAlbum(albumId)
+
     /**
      * Creates a new user album and pushes the updated index.
      */
@@ -33,7 +36,7 @@ class AlbumRepository @Inject constructor(
             coverMediaId = null,
         )
         albumDao.insertAlbum(album)
-        indexRepository.pushIndex()
+        indexRepository.pushFullSnapshot()
         album
     }
 
@@ -42,7 +45,7 @@ class AlbumRepository @Inject constructor(
      */
     suspend fun renameAlbum(albumId: String, newTitle: String) = withContext(Dispatchers.IO) {
         albumDao.renameAlbum(albumId, newTitle.trim())
-        indexRepository.pushIndex()
+        indexRepository.pushFullSnapshot()
     }
 
     /**
@@ -50,7 +53,7 @@ class AlbumRepository @Inject constructor(
      */
     suspend fun deleteAlbum(albumId: String) = withContext(Dispatchers.IO) {
         albumDao.deleteAlbum(albumId)
-        indexRepository.pushIndex()
+        indexRepository.pushFullSnapshot()
     }
 
     /**
@@ -62,13 +65,12 @@ class AlbumRepository @Inject constructor(
         }
         albumDao.insertCrossRefs(refs)
 
-        // Set cover image if missing
         val album = albumDao.getAlbumById(albumId)
         if (album != null && album.coverMediaId.isNullOrEmpty() && mediaIds.isNotEmpty()) {
             albumDao.insertAlbum(album.copy(coverMediaId = mediaIds.first()))
         }
 
-        indexRepository.pushIndex()
+        indexRepository.pushFullSnapshot()
     }
 
     /**
@@ -76,7 +78,7 @@ class AlbumRepository @Inject constructor(
      */
     suspend fun removeMediaFromAlbum(albumId: String, mediaId: String) = withContext(Dispatchers.IO) {
         albumDao.removeCrossRef(albumId, mediaId)
-        indexRepository.pushIndex()
+        indexRepository.pushFullSnapshot()
     }
 
     /**

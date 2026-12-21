@@ -1,43 +1,32 @@
 package com.qaxlabs.openphotos.ui.components
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.outlined.CloudUpload
-import androidx.compose.material.icons.outlined.GridView
-import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CollectionsBookmark
+import androidx.compose.material.icons.filled.Photo
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.CloudQueue
+import androidx.compose.material.icons.outlined.CollectionsBookmark
+import androidx.compose.material.icons.outlined.Photo
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.qaxlabs.openphotos.ui.theme.Mist
-import com.qaxlabs.openphotos.ui.theme.Signal
 
 enum class NavDestination {
-    VAULT, BACKUP, SETTINGS
+    PHOTOS, COLLECTIONS, SEARCH, BACKUP
 }
 
 /**
- * Floating Glass Bottom Navigation Capsule (design_system.md §9).
- *
- * Inset 12dp from screen bottom and side edges (not edge-to-edge).
- * 3 destinations: Vault, Backup, Settings.
- * Active item tinted Signal (#6E5BFF), inactive items tinted Mist (#8B90A3).
+ * Google Photos-style Material 3 bottom NavigationBar with 4 tabs:
+ * Photos, Collections, Search, Backup.
  */
 @Composable
 fun BottomNavCapsule(
@@ -45,87 +34,89 @@ fun BottomNavCapsule(
     onNavigate: (NavDestination) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 12.dp),
-        contentAlignment = Alignment.Center,
+    NavigationBar(
+        modifier = modifier,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 0.dp,
     ) {
-        GlassBox(
-            shape = RoundedCornerShape(32.dp),
-            modifier = Modifier.height(60.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.SpaceAround,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                NavItem(
-                    label = "Vault",
-                    selectedIcon = Icons.Filled.GridView,
-                    unselectedIcon = Icons.Outlined.GridView,
-                    isSelected = currentDestination == NavDestination.VAULT,
-                    onClick = { onNavigate(NavDestination.VAULT) },
-                )
-
-                NavItem(
-                    label = "Backup",
-                    selectedIcon = Icons.Filled.CloudUpload,
-                    unselectedIcon = Icons.Outlined.CloudUpload,
-                    isSelected = currentDestination == NavDestination.BACKUP,
-                    onClick = { onNavigate(NavDestination.BACKUP) },
-                )
-
-                NavItem(
-                    label = "Settings",
-                    selectedIcon = Icons.Filled.Settings,
-                    unselectedIcon = Icons.Outlined.Settings,
-                    isSelected = currentDestination == NavDestination.SETTINGS,
-                    onClick = { onNavigate(NavDestination.SETTINGS) },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun RowScope.NavItem(
-    label: String,
-    selectedIcon: ImageVector,
-    unselectedIcon: ImageVector,
-    isSelected: Boolean,
-    onClick: () -> Unit,
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val tint = if (isSelected) Signal else Mist
-
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-        modifier = Modifier
-            .weight(1f)
-            .fillMaxHeight()
-            .clip(CircleShape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick,
-            ),
-    ) {
-        Icon(
-            imageVector = if (isSelected) selectedIcon else unselectedIcon,
-            contentDescription = label,
-            tint = tint,
-            modifier = Modifier.size(22.dp),
+        val itemColors = NavigationBarItemDefaults.colors(
+            selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            selectedTextColor = MaterialTheme.colorScheme.onSurface,
+            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
-            color = tint,
+
+        NavigationBarItem(
+            selected = currentDestination == NavDestination.PHOTOS,
+            onClick = { onNavigate(NavDestination.PHOTOS) },
+            icon = {
+                Icon(
+                    imageVector = if (currentDestination == NavDestination.PHOTOS) Icons.Filled.Photo else Icons.Outlined.Photo,
+                    contentDescription = "Photos",
+                )
+            },
+            label = {
+                Text(
+                    text = "Photos",
+                    fontWeight = if (currentDestination == NavDestination.PHOTOS) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            },
+            colors = itemColors,
+        )
+
+        NavigationBarItem(
+            selected = currentDestination == NavDestination.COLLECTIONS,
+            onClick = { onNavigate(NavDestination.COLLECTIONS) },
+            icon = {
+                Icon(
+                    imageVector = if (currentDestination == NavDestination.COLLECTIONS) Icons.Filled.CollectionsBookmark else Icons.Outlined.CollectionsBookmark,
+                    contentDescription = "Collections",
+                )
+            },
+            label = {
+                Text(
+                    text = "Collections",
+                    fontWeight = if (currentDestination == NavDestination.COLLECTIONS) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            },
+            colors = itemColors,
+        )
+
+        NavigationBarItem(
+            selected = currentDestination == NavDestination.SEARCH,
+            onClick = { onNavigate(NavDestination.SEARCH) },
+            icon = {
+                Icon(
+                    imageVector = if (currentDestination == NavDestination.SEARCH) Icons.Filled.Search else Icons.Outlined.Search,
+                    contentDescription = "Search",
+                )
+            },
+            label = {
+                Text(
+                    text = "Search",
+                    fontWeight = if (currentDestination == NavDestination.SEARCH) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            },
+            colors = itemColors,
+        )
+
+        NavigationBarItem(
+            selected = currentDestination == NavDestination.BACKUP,
+            onClick = { onNavigate(NavDestination.BACKUP) },
+            icon = {
+                Icon(
+                    imageVector = if (currentDestination == NavDestination.BACKUP) Icons.Filled.CloudDone else Icons.Outlined.CloudQueue,
+                    contentDescription = "Backup",
+                )
+            },
+            label = {
+                Text(
+                    text = "Backup",
+                    fontWeight = if (currentDestination == NavDestination.BACKUP) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            },
+            colors = itemColors,
         )
     }
 }

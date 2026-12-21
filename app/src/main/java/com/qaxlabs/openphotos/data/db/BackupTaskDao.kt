@@ -14,8 +14,11 @@ import java.util.UUID
 @Dao
 interface BackupTaskDao {
 
-    @Query("SELECT * FROM backup_sessions WHERE status IN ('ACTIVE', 'PAUSED') ORDER BY createdAt DESC LIMIT 1")
+    @Query("SELECT s.* FROM backup_sessions s WHERE s.status IN ('ACTIVE', 'PAUSED') AND EXISTS (SELECT 1 FROM backup_tasks t WHERE t.sessionId = s.sessionId AND t.state IN ('QUEUED', 'UPLOADING', 'FLOOD_WAIT')) ORDER BY s.createdAt DESC LIMIT 1")
     fun observeActiveSession(): Flow<BackupSessionEntity?>
+
+    @Query("SELECT * FROM backup_sessions ORDER BY createdAt DESC LIMIT 1")
+    fun observeLatestSession(): Flow<BackupSessionEntity?>
 
     @Query("SELECT * FROM backup_sessions WHERE status IN ('ACTIVE', 'PAUSED') ORDER BY createdAt DESC LIMIT 1")
     suspend fun getActiveSession(): BackupSessionEntity?
@@ -44,17 +47,56 @@ interface BackupTaskDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTasks(tasks: List<BackupTaskEntity>)
 
+    @Query("UPDATE backup_tasks SET state = 'QUEUED' WHERE state = 'UPLOADING'")
+    suspend fun resetStuckUploadingTasks()
+
     @Query("SELECT * FROM backup_tasks WHERE state IN ('QUEUED', 'FLOOD_WAIT') AND nextAttemptTimestamp <= :currentTime ORDER BY priority ASC, createdAt ASC LIMIT :limit")
     suspend fun getPendingTasks(currentTime: Long, limit: Int = 20): List<BackupTaskEntity>
 
-    @Query("SELECT * FROM backup_tasks WHERE sessionId = :sessionId ORDER BY priority ASC, createdAt ASC")
+    @Query("""
+        SELECT * FROM backup_tasks
+        WHERE sessionId = :sessionId
+        ORDER BY CASE state
+            WHEN 'UPLOADING' THEN 0
+            WHEN 'FLOOD_WAIT' THEN 1
+            WHEN 'FAILED' THEN 2
+            WHEN 'ACCOUNT_RESTRICTED' THEN 3
+            WHEN 'QUEUED' THEN 4
+            ELSE 5
+        END ASC, priority ASC, createdAt ASC
+        LIMIT 250
+    """)
     fun observeTasksForSession(sessionId: String): Flow<List<BackupTaskEntity>>
 
     @Query("SELECT * FROM backup_tasks WHERE sessionId = :sessionId ORDER BY priority ASC, createdAt ASC")
     suspend fun getTasksForSession(sessionId: String): List<BackupTaskEntity>
 
+    @Query("""
+        SELECT
+            COUNT(*) AS totalCount,
+            COALESCE(SUM(CASE WHEN state = 'COMPLETED' THEN 1 ELSE 0 END), 0) AS completedCount,
+            COALESCE(SUM(CASE WHEN state IN ('FAILED', 'ACCOUNT_RESTRICTED') THEN 1 ELSE 0 END), 0) AS failedCount,
+            COALESCE(SUM(CASE WHEN state IN ('QUEUED', 'UPLOADING', 'FLOOD_WAIT') THEN 1 ELSE 0 END), 0) AS pendingCount,
+            COALESCE(SUM(totalBytes), 0) AS totalBytes,
+            COALESCE(SUM(CASE WHEN state = 'COMPLETED' THEN totalBytes ELSE 0 END), 0) AS uploadedBytes
+        FROM backup_tasks
+        WHERE sessionId = :sessionId
+    """)
+    suspend fun getSessionProgressSummary(sessionId: String): SessionProgressSummary
+
     @Query("SELECT * FROM backup_tasks WHERE mediaId IN (:mediaIds)")
     suspend fun getTasksForMediaIds(mediaIds: List<String>): List<BackupTaskEntity>
+
+    @Transaction
+    suspend fun getTasksForMediaIdsChunked(mediaIds: List<String>): List<BackupTaskEntity> {
+        if (mediaIds.isEmpty()) return emptyList()
+        if (mediaIds.size <= 500) return getTasksForMediaIds(mediaIds)
+        val result = ArrayList<BackupTaskEntity>(mediaIds.size)
+        mediaIds.chunked(500).forEach { chunk ->
+            result.addAll(getTasksForMediaIds(chunk))
+        }
+        return result
+    }
 
     @Query("UPDATE backup_tasks SET sessionId = :targetSessionId WHERE sessionId = :sourceSessionId")
     suspend fun reassignSessionTasks(sourceSessionId: String, targetSessionId: String)
@@ -72,6 +114,14 @@ interface BackupTaskDao {
         lastError: String? = null,
         nextAttemptTimestamp: Long = 0L,
         retryCount: Int = 0,
+        updatedAt: Long = System.currentTimeMillis(),
+    )
+
+    @Query("UPDATE backup_tasks SET sessionId = :sessionId, state = 'QUEUED', priority = :priority, lastError = NULL, nextAttemptTimestamp = 0, retryCount = 0, updatedAt = :updatedAt WHERE taskId = :taskId")
+    suspend fun resetTaskForSession(
+        taskId: String,
+        sessionId: String,
+        priority: Int,
         updatedAt: Long = System.currentTimeMillis(),
     )
 
@@ -96,6 +146,20 @@ interface BackupTaskDao {
     suspend fun deleteSession(sessionId: String)
 
     /**
+     * Cleans up active/paused sessions that have no remaining QUEUED, UPLOADING, or FLOOD_WAIT tasks.
+     */
+    @Transaction
+    suspend fun cleanStaleActiveSessions() {
+        val activeSessions = getActiveOrPausedSessions()
+        for (session in activeSessions) {
+            val summary = getSessionProgressSummary(session.sessionId)
+            if (summary.pendingCount == 0) {
+                updateSessionStatus(session.sessionId, "COMPLETED")
+            }
+        }
+    }
+
+    /**
      * Atomically reconciles sessions and appends deduplicated user backup tasks.
      */
     @Transaction
@@ -108,6 +172,9 @@ interface BackupTaskDao {
         val activeOrPaused = getActiveOrPausedSessions()
         val primarySession = if (activeOrPaused.isNotEmpty()) {
             val primary = activeOrPaused.first()
+            if (primary.status == "PAUSED") {
+                updateSessionStatus(primary.sessionId, "ACTIVE")
+            }
             for (i in 1 until activeOrPaused.size) {
                 val secondary = activeOrPaused[i]
                 reassignSessionTasks(secondary.sessionId, primary.sessionId)
@@ -127,9 +194,9 @@ interface BackupTaskDao {
             newSession
         }
 
-        // 2. Query existing tasks for deduplication & failure reset
+        // 2. Query existing tasks in chunks for deduplication & failure reset (avoids SQLite 999 bind limit)
         val candidateMediaIds = candidateMediaList.map { it.mediaId }
-        val existingTasks = getTasksForMediaIds(candidateMediaIds).associateBy { it.mediaId }
+        val existingTasks = getTasksForMediaIdsChunked(candidateMediaIds).associateBy { it.mediaId }
 
         val tasksToInsert = mutableListOf<BackupTaskEntity>()
 
@@ -142,16 +209,13 @@ interface BackupTaskDao {
                         continue
                     }
                     "FAILED", "CANCELLED" -> {
-                        // Reset failed/cancelled task
-                        updateTaskState(
+                        // Reset failed/cancelled task and attach to the active session
+                        resetTaskForSession(
                             taskId = existing.taskId,
-                            state = "QUEUED",
-                            lastError = null,
-                            nextAttemptTimestamp = 0L,
-                            retryCount = 0,
+                            sessionId = primarySession.sessionId,
+                            priority = priority,
                             updatedAt = now,
                         )
-                        updateTaskPriority(existing.taskId, priority, now)
                     }
                 }
             } else {
@@ -172,17 +236,24 @@ interface BackupTaskDao {
         }
 
         if (tasksToInsert.isNotEmpty()) {
-            insertTasks(tasksToInsert)
+            tasksToInsert.chunked(500).forEach { insertTasks(it) }
         }
 
-        // 3. Recalculate session totals
-        val allSessionTasks = getTasksForSession(primarySession.sessionId)
-        val updatedTotalItems = allSessionTasks.size
-        val updatedTotalBytes = allSessionTasks.sumOf { it.totalBytes }
-        updateSessionTotals(primarySession.sessionId, updatedTotalItems, updatedTotalBytes)
+        // 3. Recalculate session totals via SQL aggregation (low RAM)
+        val summary = getSessionProgressSummary(primarySession.sessionId)
+        updateSessionTotals(primarySession.sessionId, summary.totalCount, summary.totalBytes)
 
         return getSession(primarySession.sessionId) ?: primarySession
     }
+
+    data class SessionProgressSummary(
+        val totalCount: Int,
+        val completedCount: Int,
+        val failedCount: Int,
+        val pendingCount: Int,
+        val totalBytes: Long,
+        val uploadedBytes: Long,
+    )
 
     data class CandidateMedia(
         val mediaId: String,

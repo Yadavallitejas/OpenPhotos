@@ -1,5 +1,6 @@
 package com.qaxlabs.openphotos.data
 
+import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
@@ -39,26 +40,56 @@ class MediaRepository @Inject constructor(
             MediaStore.MediaColumns.MIME_TYPE,
             MediaStore.MediaColumns.DATE_ADDED,
             MediaStore.MediaColumns.DATA,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
         )
     }
 
     val scanProgress: StateFlow<ScanProgress> = scanner.progress
 
-    /** Checks if required media permissions are granted based on API level. */
+    /** Checks if at least partial/full media read permissions are granted based on API level. */
     fun hasMediaPermissions(): Boolean {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+                hasImagePermission() || hasVideoPermission() ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                hasImagePermission() || hasVideoPermission()
+            }
+            else -> {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+    }
+
+    fun hasImagePermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val img = ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
-            val vid = ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
-            img && vid
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED)
         } else {
-            ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun hasVideoPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED)
+        } else {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
     }
 
     /** Triggers a full media discovery scan across device storage. */
     suspend fun startFullScan(forceShowProgress: Boolean = false): Int {
         if (!hasMediaPermissions()) return 0
-        return scanner.performFullScan(forceShowProgress)
+        return scanner.performFullScan(
+            forceShowProgress = forceShowProgress,
+            scanImages = hasImagePermission(),
+            scanVideos = hasVideoPermission(),
+        )
     }
 
     /** Registers ContentObserver for real-time camera roll updates. */
@@ -73,12 +104,16 @@ class MediaRepository @Inject constructor(
     }
 
     /**
-     * Returns all images and videos from external storage, merged and sorted newest-first.
+     * Returns all permitted images and videos from external storage, merged and sorted newest-first.
      */
     suspend fun queryAll(): List<MediaItem> = withContext(Dispatchers.IO) {
         buildList {
-            addAll(queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI))
-            addAll(queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI))
+            if (hasImagePermission()) {
+                addAll(queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI))
+            }
+            if (hasVideoPermission()) {
+                addAll(queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI))
+            }
             sortByDescending { it.dateAdded }
         }
     }
@@ -87,39 +122,46 @@ class MediaRepository @Inject constructor(
     private fun queryCollection(collectionUri: Uri): List<MediaItem> {
         val results = mutableListOf<MediaItem>()
 
-        context.contentResolver.query(
-            collectionUri,
-            PROJECTION,
-            null,
-            null,
-            SORT_ORDER,
-        )?.use { cursor ->
-            val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
-            val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
-            val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
-            val dateCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
-            val dataCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+        runCatching {
+            context.contentResolver.query(
+                collectionUri,
+                PROJECTION,
+                null,
+                null,
+                SORT_ORDER,
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+                val dateCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+                val dataCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                val bucketCol = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
 
-            while (cursor.moveToNext()) {
-                val id = cursor.getLong(idCol)
-                val displayName = cursor.getString(nameCol) ?: "Unknown"
-                val sizeBytes = cursor.getLong(sizeCol)
-                val mimeType = cursor.getString(mimeCol) ?: "application/octet-stream"
-                val dateAdded = cursor.getLong(dateCol)
-                val absolutePath = if (dataCol >= 0) cursor.getString(dataCol) else null
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val displayName = cursor.getString(nameCol) ?: "Unknown"
+                    val sizeBytes = cursor.getLong(sizeCol)
+                    val mimeType = cursor.getString(mimeCol) ?: "application/octet-stream"
+                    val dateAdded = cursor.getLong(dateCol)
+                    val absolutePath = if (dataCol >= 0) cursor.getString(dataCol) else null
+                    val bucketName = if (bucketCol >= 0) cursor.getString(bucketCol) else null
 
-                val contentUri = ContentUris.withAppendedId(collectionUri, id)
+                    if (sizeBytes <= 0L) continue
 
-                results += MediaItem(
-                    id = id,
-                    uri = contentUri,
-                    displayName = displayName,
-                    sizeBytes = sizeBytes,
-                    mimeType = mimeType,
-                    dateAdded = dateAdded,
-                    absolutePath = absolutePath,
-                )
+                    val contentUri = ContentUris.withAppendedId(collectionUri, id)
+
+                    results += MediaItem(
+                        id = id,
+                        uri = contentUri,
+                        displayName = displayName,
+                        sizeBytes = sizeBytes,
+                        mimeType = mimeType,
+                        dateAdded = dateAdded,
+                        absolutePath = absolutePath,
+                        bucketName = bucketName,
+                    )
+                }
             }
         }
 

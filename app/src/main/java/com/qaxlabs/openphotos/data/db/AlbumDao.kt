@@ -50,4 +50,10 @@ interface AlbumDao {
 
     @Query("SELECT COUNT(*) FROM album_media_cross_ref WHERE albumId = :albumId")
     fun observeItemCountForAlbum(albumId: String): Flow<Int>
+
+    @Query("SELECT * FROM album_media_cross_ref")
+    suspend fun getAllCrossRefs(): List<ItemAlbumCrossRef>
+
+    @Query("SELECT * FROM album_media_cross_ref WHERE mediaId = :mediaId")
+    suspend fun getCrossRefsForMedia(mediaId: String): List<ItemAlbumCrossRef>
 }

@@ -8,6 +8,7 @@ import com.qaxlabs.openphotos.data.di.ApplicationScope
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -235,41 +236,44 @@ class UploadRepository @Inject constructor(
             null,   // caption
         )
 
-        // 4. Send the message. TDLib returns a temporary message with a negative ID.
-        val sendReq = TdApi.SendMessage().also { m ->
-            m.chatId = chatId
-            m.inputMessageContent = inputContent
-        }
-        val tempMessage = client.send(sendReq) as TdApi.Message
+        // 4. Send the message and await progress/completion without missing updates
+        val successUpdate = kotlinx.coroutines.coroutineScope {
+            var tempMessageId = 0L
+            var fileId = 0
 
-        val tempMessageId = tempMessage.id         // negative (local-only) ID
-        val fileId = extractFileId(tempMessage)    // TDLib file ID for progress tracking
-
-        // 5. Track per-byte upload progress via UpdateFile (FR-UPLOAD-3).
-        //    Runs concurrently with the completion wait below.
-        val progressJob = scope.launch {
-            client.updates
-                .filterIsInstance<TdApi.UpdateFile>()
-                .collect { upd ->
-                    if (upd.file.id == fileId) {
-                        val uploaded = upd.file.remote.uploadedSize
-                        val total    = if (upd.file.size > 0L) upd.file.size
-                                       else item.mediaItem.sizeBytes
-                        setItemState(item.id, UploadState.Uploading(uploaded, total))
-                    }
+            val completionDeferred = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                withTimeout(UPLOAD_TIMEOUT_MS) {
+                    client.updates
+                        .filterIsInstance<TdApi.UpdateMessageSendSucceeded>()
+                        .first { tempMessageId != 0L && it.oldMessageId == tempMessageId }
                 }
-        }
-
-        // 6. Wait for Telegram to acknowledge the message as sent (upload complete).
-        val successUpdate = try {
-            withTimeout(UPLOAD_TIMEOUT_MS) {
-                client.updates
-                    .filterIsInstance<TdApi.UpdateMessageSendSucceeded>()
-                    .first { it.oldMessageId == tempMessageId }
             }
-        } finally {
-            progressJob.cancel()    // stop progress collection regardless of outcome
-            thumbInfo?.file?.delete()  // clean up temp generated thumbnail file
+
+            val progressJob = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                client.updates
+                    .filterIsInstance<TdApi.UpdateFile>()
+                    .collect { upd ->
+                        if (fileId != 0 && upd.file.id == fileId) {
+                            val uploaded = upd.file.remote.uploadedSize
+                            val total = if (upd.file.size > 0L) upd.file.size else item.mediaItem.sizeBytes
+                            setItemState(item.id, UploadState.Uploading(uploaded, total))
+                        }
+                    }
+            }
+
+            try {
+                val sendReq = TdApi.SendMessage().also { m ->
+                    m.chatId = chatId
+                    m.inputMessageContent = inputContent
+                }
+                val tempMessage = client.send(sendReq) as TdApi.Message
+                tempMessageId = tempMessage.id
+                fileId = extractFileId(tempMessage)
+                completionDeferred.await()
+            } finally {
+                progressJob.cancel()
+                thumbInfo?.file?.delete()
+            }
         }
 
         val realMessageId = successUpdate.message.id
@@ -279,16 +283,21 @@ class UploadRepository @Inject constructor(
         val takenAtMillis = item.mediaItem.dateAdded * 1_000L
         val nowMillis = System.currentTimeMillis()
 
-        // 7. Persist to Room — includes the new indexId, sha256, and thumbnailRemoteId for FR-INDEX.
+        // Use canonical local_<id> when present in UnifiedMediaDao so no duplicate rows appear
+        val canonicalId = "local_${item.mediaItem.id}"
+        val existingMedia = unifiedMediaDao.getById(canonicalId)?.media
+        val resolvedId = if (existingMedia != null) canonicalId else item.id
+
+        // 7. Persist to Room
         dao.insert(
             UploadedItemEntity(
-                indexId           = item.id,   // queue item UUID doubles as stable index ID
+                indexId           = resolvedId,
                 localUri          = item.mediaItem.uri.toString(),
                 displayName       = item.mediaItem.displayName,
                 sizeBytes         = item.mediaItem.sizeBytes,
                 mimeType          = item.mediaItem.mimeType,
                 sha256            = sha256,
-                takenAt           = takenAtMillis,
+                takenAt           = existingMedia?.createdAt ?: takenAtMillis,
                 telegramChatId    = chatId,
                 telegramMessageId = realMessageId,
                 uploadedAt        = nowMillis,
@@ -299,24 +308,29 @@ class UploadRepository @Inject constructor(
         // Persist to UnifiedMediaDao
         val isVideo = item.mediaItem.mimeType.startsWith("video/")
         val mediaEntity = com.qaxlabs.openphotos.data.db.MediaEntity(
-            id = item.id,
+            id = resolvedId,
             filename = item.mediaItem.displayName,
             mimeType = item.mediaItem.mimeType,
             mediaType = if (isVideo) "VIDEO" else "IMAGE",
             sizeBytes = item.mediaItem.sizeBytes,
-            createdAt = takenAtMillis,
+            width = existingMedia?.width ?: 0,
+            height = existingMedia?.height ?: 0,
+            durationMs = existingMedia?.durationMs ?: 0L,
+            createdAt = existingMedia?.createdAt ?: takenAtMillis,
             modifiedAt = nowMillis,
             sha256 = sha256,
+            favorite = existingMedia?.favorite ?: false,
+            trashState = existingMedia?.trashState ?: false,
             backupStatus = "BACKED_UP",
         )
         val localMeta = com.qaxlabs.openphotos.data.db.LocalMediaMetadataEntity(
-            mediaId = item.id,
+            mediaId = resolvedId,
             localUri = item.mediaItem.uri.toString(),
             devicePath = item.mediaItem.absolutePath,
-            dateAdded = takenAtMillis,
+            dateAdded = existingMedia?.createdAt ?: takenAtMillis,
         )
         val remoteMeta = com.qaxlabs.openphotos.data.db.RemoteMediaMetadataEntity(
-            mediaId = item.id,
+            mediaId = resolvedId,
             telegramChatId = chatId,
             telegramMessageId = realMessageId,
             thumbnailRemoteId = remoteThumbId,

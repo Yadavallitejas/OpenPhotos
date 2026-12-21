@@ -1,7 +1,15 @@
 package com.qaxlabs.openphotos.data
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
+import com.qaxlabs.openphotos.data.db.AlbumDao
+import com.qaxlabs.openphotos.data.db.AlbumEntity
+import com.qaxlabs.openphotos.data.db.ItemAlbumCrossRef
+import com.qaxlabs.openphotos.data.db.LocalMediaMetadataEntity
+import com.qaxlabs.openphotos.data.db.MediaEntity
+import com.qaxlabs.openphotos.data.db.RemoteMediaMetadataEntity
+import com.qaxlabs.openphotos.data.db.UnifiedMediaDao
 import com.qaxlabs.openphotos.data.db.UploadedItemDao
 import com.qaxlabs.openphotos.data.db.UploadedItemEntity
 import com.qaxlabs.openphotos.data.di.ApplicationScope
@@ -9,6 +17,10 @@ import com.qaxlabs.openphotos.data.engine.OrphanedUploadReconciler
 import com.qaxlabs.openphotos.data.engine.VaultIndexJournalEngine
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,8 +29,8 @@ import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.drinkless.tdlib.TdApi
 import java.io.File
@@ -37,7 +49,8 @@ sealed class SyncState {
 class IndexRepository @Inject constructor(
     private val client: TelegramClient,
     private val dao: UploadedItemDao,
-    private val unifiedMediaDao: com.qaxlabs.openphotos.data.db.UnifiedMediaDao,
+    private val unifiedMediaDao: UnifiedMediaDao,
+    private val albumDao: AlbumDao,
     private val secureStore: SecureStore,
     private val vaultChannelRepository: VaultChannelRepository,
     private val journalEngine: VaultIndexJournalEngine,
@@ -50,120 +63,260 @@ class IndexRepository @Inject constructor(
         private const val DOWNLOAD_TIMEOUT_MS = 30_000L
     }
 
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
     private val _syncState = MutableStateFlow<SyncState>(SyncState.Idle)
     val syncState: StateFlow<SyncState> = _syncState.asStateFlow()
 
     private val pushMutex = Mutex()
+    private val syncMutex = Mutex()
 
     /**
-     * Pulls the remote index from the vault channel and reconciles it into Room.
-     * Supports V1 to V2 safe migration and orphan reconciliation.
+     * Pulls the remote index (V1 or V2 + journal deltas) from the Telegram vault channel
+     * and merges it cleanly into Room WITHOUT wiping local device media.
+     * Also reconciles any untracked media messages directly from channel history.
      */
-    suspend fun syncFromRemote() {
-        _syncState.value = SyncState.Syncing
-        try {
-            val chatId = vaultChannelRepository.getOrCreateVaultChannel()
-            val indexMessage = findIndexMessage(chatId)
+    suspend fun syncFromRemote() = syncMutex.withLock {
+        withContext(Dispatchers.IO) {
+            _syncState.value = SyncState.Syncing
+            try {
+                val chatId = vaultChannelRepository.getOrCreateVaultChannel()
+                val discovered = scanForIndexAndJournals(chatId)
 
-            if (indexMessage != null) {
-                val jsonText = downloadDocumentText(indexMessage)
+                val mergedEntries = LinkedHashMap<String, VaultIndexEntryV2>()
+                val restoredAlbums = mutableListOf<VaultIndexAlbumEntry>()
+                var snapshotSeq = 0L
 
-                val index = Json.decodeFromString<VaultIndex>(jsonText)
+                val indexMessage = discovered.snapshotMessage
+                if (indexMessage != null) {
+                    val jsonText = downloadDocumentText(indexMessage)
+                    val docName = (indexMessage.content as? TdApi.MessageDocument)?.document?.fileName ?: ""
 
-                dao.clearAll()
-                unifiedMediaDao.clearAll()
-
-                val legacyEntities = index.files.map { entry -> entry.toEntity(chatId) }
-                dao.insertAll(legacyEntities)
-
-                for (entry in index.files) {
-                    val entity = entry.toEntity(chatId)
-                    val isVideo = entity.mimeType.startsWith("video/")
-                    val mediaEntity = com.qaxlabs.openphotos.data.db.MediaEntity(
-                        id = entity.indexId,
-                        filename = entity.displayName,
-                        mimeType = entity.mimeType,
-                        mediaType = if (isVideo) "VIDEO" else "IMAGE",
-                        sizeBytes = entity.sizeBytes,
-                        createdAt = entity.takenAt,
-                        modifiedAt = entity.uploadedAt,
-                        sha256 = entity.sha256,
-                        backupStatus = "REMOTE_ONLY",
-                    )
-                    val remoteMeta = com.qaxlabs.openphotos.data.db.RemoteMediaMetadataEntity(
-                        mediaId = entity.indexId,
-                        telegramChatId = entity.telegramChatId,
-                        telegramMessageId = entity.telegramMessageId,
-                        thumbnailRemoteId = entity.thumbnailRemoteId,
-                        uploadedAt = entity.uploadedAt,
-                    )
-                    val localMeta = if (entity.localUri.isNotBlank()) {
-                        com.qaxlabs.openphotos.data.db.LocalMediaMetadataEntity(
-                            mediaId = entity.indexId,
-                            localUri = entity.localUri,
-                            devicePath = null,
-                            dateAdded = entity.takenAt,
-                        )
-                    } else null
-
-                    unifiedMediaDao.upsertUnifiedMedia(mediaEntity, localMeta, remoteMeta)
+                    if (docName == VaultIndexV2Spec.V2_INDEX_FILENAME || jsonText.contains("\"sequenceNumber\"")) {
+                        val v2 = json.decodeFromString<VaultIndexV2>(jsonText)
+                        snapshotSeq = v2.sequenceNumber
+                        journalEngine.updateSequenceWatermark(v2.sequenceNumber)
+                        v2.files.forEach { entry ->
+                            if (entry.messageId != 0L) {
+                                mergedEntries[entry.id] = entry
+                            }
+                        }
+                        restoredAlbums.addAll(v2.albums)
+                    } else {
+                        val v1 = json.decodeFromString<VaultIndex>(jsonText)
+                        v1.files.forEach { entry ->
+                            if (entry.messageId != 0L) {
+                                mergedEntries[entry.id] = entry.toV2(chatId)
+                            }
+                        }
+                    }
+                    secureStore.setIndexMessageId(indexMessage.id)
                 }
 
-                // Run orphan reconciler to discover untracked uploads
+                // Replay any journal deltas newer than snapshot
+                val parsedDeltas = discovered.journalMessages.mapNotNull { msg ->
+                    runCatching {
+                        val text = downloadDocumentText(msg)
+                        json.decodeFromString<VaultIndexDelta>(text)
+                    }.getOrNull()
+                }.sortedBy { it.sequenceNumber }
+
+                for (delta in parsedDeltas) {
+                    journalEngine.updateSequenceWatermark(delta.sequenceNumber)
+                    if (delta.sequenceNumber > snapshotSeq) {
+                        delta.addedFiles.forEach { entry ->
+                            if (entry.messageId != 0L) mergedEntries[entry.id] = entry
+                        }
+                        delta.updatedFiles.forEach { entry ->
+                            if (entry.messageId != 0L) mergedEntries[entry.id] = entry
+                        }
+                        delta.deletedFileIds.forEach { deletedId ->
+                            mergedEntries.remove(deletedId)
+                        }
+                    }
+                }
+
+                // Restore albums
+                for (albumEntry in restoredAlbums) {
+                    val createdMillis = runCatching { Instant.parse(albumEntry.createdAt).toEpochMilli() }
+                        .getOrDefault(System.currentTimeMillis())
+                    albumDao.insertAlbum(
+                        AlbumEntity(
+                            albumId = albumEntry.id,
+                            title = albumEntry.title,
+                            createdAt = createdMillis,
+                            coverMediaId = albumEntry.coverIndexId,
+                        )
+                    )
+                }
+
+                // Clean up any invalid/ghost remote records from earlier versions before merging
+                unifiedMediaDao.deleteInvalidRemoteMetadata()
+                unifiedMediaDao.deleteOrphanedGhostRemoteItems()
+
+                // Merge remote entries into Room while preserving valid local device copies
+                val legacyEntities = mutableListOf<UploadedItemEntity>()
+                val albumCrossRefs = mutableListOf<ItemAlbumCrossRef>()
+
+                for (entry in mergedEntries.values) {
+                    val mergedId = mergeRemoteEntryIntoRoom(entry, chatId)
+                    legacyEntities.add(entry.toLegacyEntity(chatId, mergedId))
+                    entry.albums.forEach { albumId ->
+                        albumCrossRefs.add(ItemAlbumCrossRef(albumId = albumId, mediaId = mergedId))
+                    }
+                }
+
+                if (albumCrossRefs.isNotEmpty()) {
+                    runCatching { albumDao.insertCrossRefs(albumCrossRefs) }
+                }
+
+                // Sync legacy UploadedItemDao cleanly
+                dao.clearAll()
+                if (legacyEntities.isNotEmpty()) {
+                    dao.insertAll(legacyEntities)
+                }
+
+                // Reconcile any untracked uploads directly from Telegram channel history
                 val orphansCount = orphanReconciler.reconcileOrphanedUploads()
                 if (orphansCount > 0) {
                     Log.i(TAG, "Reconciled $orphansCount orphaned uploads from Telegram channel.")
                 }
 
-                secureStore.setIndexMessageId(indexMessage.id)
-
-                val totalCount = index.files.size + orphansCount
-                Log.i(TAG, "Synced $totalCount items from remote index (including $orphansCount orphans)")
+                val totalCount = mergedEntries.size + orphansCount
+                Log.i(TAG, "Synced $totalCount cloud items (index=${mergedEntries.size}, orphans=$orphansCount)")
                 _syncState.value = SyncState.Done(totalCount)
-            } else {
-                Log.i(TAG, "No remote index found — fresh account")
-                _syncState.value = SyncState.Done(0)
+            } catch (e: Exception) {
+                Log.e(TAG, "syncFromRemote failed", e)
+                _syncState.value = SyncState.Error(e.message ?: "Sync failed")
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "syncFromRemote failed", e)
-            _syncState.value = SyncState.Error(e.message ?: "Sync failed")
         }
     }
 
+    private suspend fun mergeRemoteEntryIntoRoom(entry: VaultIndexEntryV2, defaultChatId: Long): String {
+        val takenAtMillis = runCatching { Instant.parse(entry.takenAt).toEpochMilli() }.getOrDefault(0L)
+        val uploadedAtMillis = runCatching { Instant.parse(entry.uploadedAt).toEpochMilli() }.getOrDefault(takenAtMillis)
+        val effectiveChatId = if (entry.chatId != 0L) entry.chatId else defaultChatId
+        val isRealChecksum = entry.checksum.startsWith("sha256:") && !entry.checksum.startsWith("sha256:local_") && entry.checksum.length > 20
+
+        // Locate any existing matching media record in Room
+        val existing = unifiedMediaDao.findByTelegramMessageId(entry.messageId)
+            ?: unifiedMediaDao.getById(entry.id)
+            ?: (if (isRealChecksum) unifiedMediaDao.findRelationBySha256(entry.checksum) else null)
+            ?: (if (entry.sizeBytes > 0L) unifiedMediaDao.findByFilenameAndSize(entry.filename, entry.sizeBytes) else null)
+
+        val targetId = existing?.media?.id ?: entry.id
+        val existingLocal = existing?.localMetadata
+        val verifiedLocal = if (existingLocal != null && isLocalUriAccessible(existingLocal.localUri, existingLocal.devicePath)) {
+            existingLocal
+        } else {
+            null
+        }
+
+        val effectiveStatus = if (verifiedLocal != null) {
+            BackupStatus.BACKED_UP.name
+        } else {
+            BackupStatus.REMOTE_ONLY.name
+        }
+
+        val isVideo = entry.mimeType.startsWith("video/")
+        val mediaEntity = MediaEntity(
+            id = targetId,
+            filename = entry.filename,
+            mimeType = entry.mimeType,
+            mediaType = if (isVideo) "VIDEO" else "IMAGE",
+            sizeBytes = entry.sizeBytes,
+            width = if (entry.width > 0) entry.width else (existing?.media?.width ?: 0),
+            height = if (entry.height > 0) entry.height else (existing?.media?.height ?: 0),
+            durationMs = if (entry.durationMs > 0L) entry.durationMs else (existing?.media?.durationMs ?: 0L),
+            createdAt = if (takenAtMillis > 0L) takenAtMillis else (existing?.media?.createdAt ?: uploadedAtMillis),
+            modifiedAt = maxOf(uploadedAtMillis, existing?.media?.modifiedAt ?: 0L),
+            sha256 = entry.checksum,
+            favorite = entry.favorite || (existing?.media?.favorite == true),
+            trashState = entry.trashState,
+            backupStatus = effectiveStatus,
+        )
+
+        val remoteMeta = RemoteMediaMetadataEntity(
+            mediaId = targetId,
+            telegramChatId = effectiveChatId,
+            telegramMessageId = entry.messageId,
+            thumbnailRemoteId = entry.thumbnailRemoteId,
+            uploadedAt = uploadedAtMillis,
+        )
+
+        if (existingLocal != null && verifiedLocal == null) {
+            unifiedMediaDao.deleteLocalMetadata(targetId)
+        }
+        unifiedMediaDao.upsertUnifiedMedia(mediaEntity, verifiedLocal, remoteMeta)
+        return targetId
+    }
+
+    private fun isLocalUriAccessible(localUri: String, devicePath: String?): Boolean {
+        if (!devicePath.isNullOrBlank()) {
+            val file = File(devicePath)
+            if (file.exists() && file.length() > 0) return true
+        }
+        if (localUri.startsWith("file://")) {
+            val file = File(localUri.removePrefix("file://"))
+            return file.exists() && file.length() > 0
+        }
+        if (localUri.startsWith("content://")) {
+            return runCatching {
+                context.contentResolver.openAssetFileDescriptor(Uri.parse(localUri), "r")?.use { true } ?: false
+            }.getOrDefault(false)
+        }
+        return false
+    }
+
     /**
-     * Builds full V2 snapshot or journal delta from Room and writes it to Telegram.
+     * Builds full V2 snapshot or incremental journal delta from Room and writes it to Telegram.
+     * Passing [deltaMediaIds] serializes only newly uploaded items for low-RAM delta pushes.
      */
-    suspend fun pushIndex() {
+    suspend fun pushIndex(deltaMediaIds: List<String>? = null) {
         pushMutex.withLock {
             try {
                 val chatId = vaultChannelRepository.getOrCreateVaultChannel()
-                val relations = unifiedMediaDao.getUnifiedMediaPaged(limit = 10_000, offset = 0)
 
                 if (journalEngine.shouldCompacting() || secureStore.getIndexMessageId() == null) {
+                    val relations = unifiedMediaDao.getAllMediaSnapshot()
                     journalEngine.createAndPushSnapshot(relations)
                 } else {
-                    val entries = relations.map { rel ->
-                        VaultIndexEntryV2(
-                            id = rel.media.id,
-                            messageId = rel.remoteMetadata?.telegramMessageId ?: 0L,
-                            filename = rel.media.filename,
-                            sizeBytes = rel.media.sizeBytes,
-                            checksum = rel.media.sha256,
-                            takenAt = Instant.ofEpochMilli(rel.media.createdAt).toString(),
-                            uploadedAt = Instant.ofEpochMilli(rel.remoteMetadata?.uploadedAt ?: rel.media.modifiedAt).toString(),
-                            mimeType = rel.media.mimeType,
-                            localUri = rel.localMetadata?.localUri ?: "",
-                            chatId = rel.remoteMetadata?.telegramChatId ?: chatId,
-                            thumbnailRemoteId = rel.remoteMetadata?.thumbnailRemoteId,
-                            favorite = rel.media.favorite,
-                            trashState = rel.media.trashState,
-                            albums = emptyList(),
-                            width = rel.media.width,
-                            height = rel.media.height,
-                            durationMs = rel.media.durationMs,
-                        )
+                    val relations = if (!deltaMediaIds.isNullOrEmpty()) {
+                        unifiedMediaDao.getByIdsChunked(deltaMediaIds)
+                    } else {
+                        unifiedMediaDao.getAllMediaSnapshot()
                     }
-                    journalEngine.appendDelta(added = entries)
+                    val crossRefs = runCatching { albumDao.getAllCrossRefs() }.getOrDefault(emptyList())
+                    val albumsByMediaId = crossRefs.groupBy({ it.mediaId }, { it.albumId })
+                    val entries = relations
+                        .filter { (it.remoteMetadata?.telegramMessageId ?: 0L) != 0L }
+                        .map { rel ->
+                            VaultIndexEntryV2(
+                                id = rel.media.id,
+                                messageId = rel.remoteMetadata!!.telegramMessageId,
+                                filename = rel.media.filename,
+                                sizeBytes = rel.media.sizeBytes,
+                                checksum = rel.media.sha256,
+                                takenAt = Instant.ofEpochMilli(rel.media.createdAt).toString(),
+                                uploadedAt = Instant.ofEpochMilli(rel.remoteMetadata.uploadedAt).toString(),
+                                mimeType = rel.media.mimeType,
+                                localUri = rel.localMetadata?.localUri ?: "",
+                                chatId = rel.remoteMetadata.telegramChatId.takeIf { it != 0L } ?: chatId,
+                                thumbnailRemoteId = rel.remoteMetadata.thumbnailRemoteId,
+                                favorite = rel.media.favorite,
+                                trashState = rel.media.trashState,
+                                albums = albumsByMediaId[rel.media.id] ?: emptyList(),
+                                width = rel.media.width,
+                                height = rel.media.height,
+                                durationMs = rel.media.durationMs,
+                            )
+                        }
+                    if (entries.isNotEmpty()) {
+                        journalEngine.appendDelta(added = entries)
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "pushIndex failed (non-fatal)", e)
@@ -171,96 +324,166 @@ class IndexRepository @Inject constructor(
         }
     }
 
-    private suspend fun findIndexMessage(chatId: Long): TdApi.Message? {
+    /**
+     * Forces a full V2 snapshot compaction (used after album/favorite/delete changes).
+     */
+    suspend fun pushFullSnapshot() {
+        pushMutex.withLock {
+            try {
+                val relations = unifiedMediaDao.getAllMediaSnapshot()
+                journalEngine.createAndPushSnapshot(relations)
+            } catch (e: Exception) {
+                Log.e(TAG, "pushFullSnapshot failed (non-fatal)", e)
+            }
+        }
+    }
+
+    private data class DiscoveredIndexMessages(
+        val snapshotMessage: TdApi.Message?,
+        val journalMessages: List<TdApi.Message>,
+    )
+
+    private suspend fun scanForIndexAndJournals(chatId: Long): DiscoveredIndexMessages {
+        var v2Snapshot: TdApi.Message? = null
+        var v1Snapshot: TdApi.Message? = null
+        val journals = mutableListOf<TdApi.Message>()
+
+        // Check cached index message first
         val cachedId = secureStore.getIndexMessageId()
         if (cachedId != null) {
             val message = runCatching {
                 client.send(TdApi.GetMessage(chatId, cachedId)) as TdApi.Message
             }.getOrNull()
-            if (message != null && message.content is TdApi.MessageDocument) {
-                return message
+            val docName = (message?.content as? TdApi.MessageDocument)?.document?.fileName
+            if (message != null && docName != null) {
+                if (docName == VaultIndexV2Spec.V2_INDEX_FILENAME) v2Snapshot = message
+                else if (docName == VaultIndex.INDEX_FILENAME || docName == VaultIndexV2Spec.V1_INDEX_FILENAME) v1Snapshot = message
+            } else {
+                secureStore.clearIndexMessageId()
             }
-            secureStore.clearIndexMessageId()
         }
-        return scanHistoryForIndex(chatId)
-    }
 
-    private suspend fun scanHistoryForIndex(chatId: Long): TdApi.Message? {
+        // Scan recent history for V2/V1 index + journal deltas
         var fromMessageId = 0L
-        repeat(2) {
+        repeat(5) {
             val historyResult = runCatching {
                 val req = TdApi.GetChatHistory().also { r ->
-                    r.chatId        = chatId
+                    r.chatId = chatId
                     r.fromMessageId = fromMessageId
-                    r.offset        = 0
-                    r.limit         = 100
-                    r.onlyLocal     = false
+                    r.offset = 0
+                    r.limit = 100
+                    r.onlyLocal = false
                 }
                 client.send(req) as TdApi.Messages
-            }.getOrNull() ?: return null
+            }.getOrNull() ?: return@repeat
+
+            if (historyResult.messages.isEmpty()) return@repeat
 
             for (msg in historyResult.messages) {
-                val content = msg.content
-                if (content is TdApi.MessageDocument &&
-                    (content.document.fileName == VaultIndex.INDEX_FILENAME ||
-                     content.document.fileName == VaultIndexV2Spec.V2_INDEX_FILENAME)) {
-                    Log.i(TAG, "Found index message via scan: ${msg.id}")
-                    return msg
+                val content = msg.content as? TdApi.MessageDocument ?: continue
+                val name = content.document.fileName
+                when {
+                    name == VaultIndexV2Spec.V2_INDEX_FILENAME && v2Snapshot == null -> v2Snapshot = msg
+                    (name == VaultIndex.INDEX_FILENAME || name == VaultIndexV2Spec.V1_INDEX_FILENAME) && v1Snapshot == null -> v1Snapshot = msg
+                    name.startsWith(VaultIndexV2Spec.JOURNAL_PREFIX) -> journals.add(msg)
                 }
             }
 
-            if (historyResult.messages.isEmpty()) return null
             fromMessageId = historyResult.messages.last().id
         }
-        return null
+
+        return DiscoveredIndexMessages(
+            snapshotMessage = v2Snapshot ?: v1Snapshot,
+            journalMessages = journals,
+        )
     }
 
-    private suspend fun downloadDocumentText(message: TdApi.Message): String {
-        val doc  = (message.content as TdApi.MessageDocument).document
+    private suspend fun downloadDocumentText(message: TdApi.Message): String = coroutineScope {
+        val doc = (message.content as TdApi.MessageDocument).document
         val file = doc.document
 
         if (file.local.isDownloadingCompleted && file.local.path.isNotEmpty()) {
-            return File(file.local.path).readText()
+            val f = File(file.local.path)
+            if (f.exists()) return@coroutineScope f.readText()
         }
 
-        client.send(TdApi.DownloadFile(file.id, 32, 0, 0, false))
-
-        val completed = withTimeout(DOWNLOAD_TIMEOUT_MS) {
-            client.updates
-                .filterIsInstance<TdApi.UpdateFile>()
-                .filter { it.file.id == file.id && it.file.local.isDownloadingCompleted }
-                .first()
+        val completedDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(DOWNLOAD_TIMEOUT_MS) {
+                client.updates
+                    .filterIsInstance<TdApi.UpdateFile>()
+                    .filter { it.file.id == file.id && it.file.local.isDownloadingCompleted }
+                    .first()
+            }
         }
-        return File(completed.file.local.path).readText()
+
+        val syncResult = runCatching {
+            client.send(TdApi.DownloadFile(file.id, 32, 0, 0, true)) as? TdApi.File
+        }.getOrNull()
+
+        if (syncResult != null && syncResult.local.isDownloadingCompleted && syncResult.local.path.isNotEmpty()) {
+            completedDeferred.cancel()
+            return@coroutineScope File(syncResult.local.path).readText()
+        }
+
+        val completed = completedDeferred.await()
+        File(completed.file.local.path).readText()
     }
 }
 
+fun VaultIndexEntry.toV2(defaultChatId: Long): VaultIndexEntryV2 = VaultIndexEntryV2(
+    id = id,
+    messageId = messageId,
+    filename = filename,
+    sizeBytes = sizeBytes,
+    checksum = checksum,
+    takenAt = takenAt,
+    uploadedAt = uploadedAt,
+    mimeType = mimeType,
+    localUri = localUri,
+    chatId = if (chatId != 0L) chatId else defaultChatId,
+    thumbnailRemoteId = thumbnailRemoteId,
+)
+
+fun VaultIndexEntryV2.toLegacyEntity(defaultChatId: Long, resolvedId: String = id): UploadedItemEntity = UploadedItemEntity(
+    indexId = resolvedId,
+    localUri = localUri,
+    displayName = filename,
+    sizeBytes = sizeBytes,
+    mimeType = mimeType,
+    sha256 = checksum,
+    takenAt = runCatching { Instant.parse(takenAt).toEpochMilli() }.getOrDefault(0L),
+    telegramChatId = if (this.chatId != 0L) this.chatId else defaultChatId,
+    telegramMessageId = messageId,
+    uploadedAt = runCatching { Instant.parse(uploadedAt).toEpochMilli() }.getOrDefault(0L),
+    thumbnailRemoteId = thumbnailRemoteId ?: "",
+)
+
 /** Converts a JSON index entry back into a Room entity during [IndexRepository.syncFromRemote]. */
 fun VaultIndexEntry.toEntity(chatId: Long): UploadedItemEntity = UploadedItemEntity(
-    indexId           = id,
-    localUri          = localUri,
-    displayName       = filename,
-    sizeBytes         = sizeBytes,
-    mimeType          = mimeType,
-    sha256            = checksum,
-    takenAt           = runCatching { Instant.parse(takenAt).toEpochMilli() }.getOrDefault(0L),
-    telegramChatId    = if (this.chatId != 0L) this.chatId else chatId,
+    indexId = id,
+    localUri = localUri,
+    displayName = filename,
+    sizeBytes = sizeBytes,
+    mimeType = mimeType,
+    sha256 = checksum,
+    takenAt = runCatching { Instant.parse(takenAt).toEpochMilli() }.getOrDefault(0L),
+    telegramChatId = if (this.chatId != 0L) this.chatId else chatId,
     telegramMessageId = messageId,
-    uploadedAt        = runCatching { Instant.parse(uploadedAt).toEpochMilli() }.getOrDefault(0L),
+    uploadedAt = runCatching { Instant.parse(uploadedAt).toEpochMilli() }.getOrDefault(0L),
     thumbnailRemoteId = thumbnailRemoteId,
 )
 
 /** Converts a Room entity to a JSON index entry for [IndexRepository.pushIndex]. */
 fun UploadedItemEntity.toIndexEntry(): VaultIndexEntry = VaultIndexEntry(
-    id                = indexId,
-    messageId         = telegramMessageId,
-    filename          = displayName,
-    sizeBytes         = sizeBytes,
-    checksum          = sha256,
-    takenAt           = Instant.ofEpochMilli(takenAt).toString(),
-    uploadedAt        = Instant.ofEpochMilli(uploadedAt).toString(),
-    mimeType          = mimeType,
-    localUri          = localUri,
-    chatId            = telegramChatId,
+    id = indexId,
+    messageId = telegramMessageId,
+    filename = displayName,
+    sizeBytes = sizeBytes,
+    checksum = sha256,
+    takenAt = Instant.ofEpochMilli(takenAt).toString(),
+    uploadedAt = Instant.ofEpochMilli(uploadedAt).toString(),
+    mimeType = mimeType,
+    localUri = localUri,
+    chatId = telegramChatId,
     thumbnailRemoteId = thumbnailRemoteId,
 )

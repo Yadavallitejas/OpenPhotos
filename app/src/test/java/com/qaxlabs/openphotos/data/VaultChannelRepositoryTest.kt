@@ -75,13 +75,31 @@ class VaultChannelRepositoryTest {
     @Test
     fun getOrCreateVaultChannel_returnsCachedIdIfAvailable() = runBlocking {
         val secureStore = FakeSecureStore().apply { cachedId = 123L }
-        val client = FakeTelegramClient()
+        val cachedChat = TdApi.Chat().apply {
+            id = 123L
+            title = VaultChannelRepository.VAULT_CHANNEL_TITLE
+            type = TdApi.ChatTypeSupergroup(10, true)
+        }
+        val client = FakeTelegramClient(existingChats = listOf(cachedChat))
         val repo = VaultChannelRepository(client, secureStore)
 
         val result = repo.getOrCreateVaultChannel()
 
         assertEquals(123L, result)
         assertFalse(client.createChannelCalled)
+    }
+
+    @Test
+    fun getOrCreateVaultChannel_recoversWhenCachedChannelNotFound() = runBlocking {
+        val secureStore = FakeSecureStore().apply { cachedId = 123L }
+        val client = FakeTelegramClient(existingChats = emptyList())
+        val repo = VaultChannelRepository(client, secureStore)
+
+        val result = repo.getOrCreateVaultChannel()
+
+        assertEquals(99999L, result)
+        assertEquals(99999L, secureStore.cachedId)
+        assertTrue(client.createChannelCalled)
     }
 
     @Test
