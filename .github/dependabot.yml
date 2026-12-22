@@ -26,6 +26,10 @@ updates:
         versions: [">= 2.1.0"]
       - dependency-name: "com.google.dagger.hilt.android"
         versions: [">= 2.58.0"]
+      - dependency-name: "gradle-wrapper"
+        versions: [">= 9.0.0"]
+      - dependency-name: "androidx.compose:compose-bom"
+        versions: [">= 2025.0.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
