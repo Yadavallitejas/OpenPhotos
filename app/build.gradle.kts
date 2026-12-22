@@ -68,7 +68,7 @@ dependencies {
     implementation("com.github.tdlibx:td:1.8.56")
 
     // ── Core & Compose ────────────────────────────────────────────────────────
-    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
@@ -81,39 +81,39 @@ dependencies {
 
 
     // ── Navigation ────────────────────────────────────────────────────────────
-    implementation("androidx.navigation:navigation-compose:2.9.8")
+    implementation("androidx.navigation:navigation-compose:2.10.2")
 
     // ── Hilt ──────────────────────────────────────────────────────────────────
-    implementation("com.google.dagger:hilt-android:2.57.1")
-    ksp("com.google.dagger:hilt-android-compiler:2.57.1")
-    implementation("androidx.hilt:hilt-navigation-compose:1.2.0")
+    implementation("com.google.dagger:hilt-android:2.61")
+    ksp("com.google.dagger:hilt-android-compiler:2.61")
+    implementation("androidx.hilt:hilt-navigation-compose:1.4.0")
 
     // ── Coroutines ────────────────────────────────────────────────────────────
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     // ── Secure Storage: DataStore + Android Keystore AES/GCM ─────────────────
     implementation("androidx.datastore:datastore-preferences:1.1.4")
 
     // ── Room (local upload-record cache — tech_stack.md §4) ──────────────────
-    implementation("androidx.room:room-runtime:2.6.1")
-    implementation("androidx.room:room-ktx:2.6.1")
-    ksp("androidx.room:room-compiler:2.6.1")
+    implementation("androidx.room:room-runtime:2.8.5")
+    implementation("androidx.room:room-ktx:2.8.5")
+    ksp("androidx.room:room-compiler:2.8.5")
 
     // ── JSON serialisation (Vault index — FR-INDEX) ───────────────────────────
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
 
     // ── WorkManager + Hilt-Work (background auto-backup — NG3) ───────────────
-    implementation("androidx.work:work-runtime-ktx:2.10.1")
-    implementation("androidx.hilt:hilt-work:1.2.0")
-    ksp("androidx.hilt:hilt-compiler:1.2.0")
+    implementation("androidx.work:work-runtime-ktx:2.12.0")
+    implementation("androidx.hilt:hilt-work:1.4.0")
+    ksp("androidx.hilt:hilt-compiler:1.4.0")
 
     // ── Media3 ExoPlayer (In-app Video Playback) ─────────────────────────────
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
 
     // ── Coil 3 (MediaStore thumbnail loading) ─────────────────────────────────
-    implementation("io.coil-kt.coil3:coil-compose:3.2.0")
-    implementation("io.coil-kt.coil3:coil-video:3.2.0")
+    implementation("io.coil-kt.coil3:coil-compose:3.7.0")
+    implementation("io.coil-kt.coil3:coil-video:3.7.0")
 
     // ── Testing ───────────────────────────────────────────────────────────────
     testImplementation("junit:junit:4.13.2")
