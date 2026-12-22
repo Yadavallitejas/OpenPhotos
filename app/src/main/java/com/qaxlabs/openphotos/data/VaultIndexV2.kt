@@ -72,4 +72,6 @@ data class VaultIndexDelta(
     val addedFiles: List<VaultIndexEntryV2> = emptyList(),
     val deletedFileIds: List<String> = emptyList(),
     val updatedFiles: List<VaultIndexEntryV2> = emptyList(),
+    val albums: List<VaultIndexAlbumEntry> = emptyList(),
+    val deletedAlbumIds: List<String> = emptyList(),
 )

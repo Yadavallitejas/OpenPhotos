@@ -31,11 +31,20 @@ interface AlbumDao {
     @Query("DELETE FROM albums WHERE albumId = :albumId")
     suspend fun deleteAlbum(albumId: String)
 
+    @Query("DELETE FROM albums WHERE albumId IN (:albumIds)")
+    suspend fun deleteAlbumsByIds(albumIds: List<String>)
+
+    @Query("UPDATE albums SET coverMediaId = :coverMediaId WHERE albumId = :albumId")
+    suspend fun updateCoverMediaId(albumId: String, coverMediaId: String?)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCrossRefs(refs: List<ItemAlbumCrossRef>)
 
     @Query("DELETE FROM album_media_cross_ref WHERE albumId = :albumId AND mediaId = :mediaId")
     suspend fun removeCrossRef(albumId: String, mediaId: String)
+
+    @Query("DELETE FROM album_media_cross_ref WHERE mediaId = :mediaId AND albumId IN (:albumIds)")
+    suspend fun removeCrossRefsForMediaInAlbums(mediaId: String, albumIds: List<String>)
 
     @Query("DELETE FROM album_media_cross_ref WHERE albumId = :albumId")
     suspend fun clearAlbumMedia(albumId: String)

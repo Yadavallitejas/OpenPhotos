@@ -56,6 +56,7 @@ open class SecureStore @Inject constructor(
         private val KEY_TDLIB_DB         = stringPreferencesKey("enc_tdlib_db_key")
         private val KEY_INDEX_MSG_ID     = stringPreferencesKey("enc_index_msg_id")
         private val KEY_VAULT_CHANNEL_ID = stringPreferencesKey("enc_vault_channel_id")
+        private val KEY_SYNCED_ALBUM_IDS = stringPreferencesKey("enc_synced_album_ids")
     }
 
     // ── Android Keystore AES-256/GCM key ─────────────────────────────────────
@@ -192,6 +193,23 @@ open class SecureStore @Inject constructor(
 
     open suspend fun clearVaultChannelId() {
         context.secureDataStore.edit { it.remove(KEY_VAULT_CHANNEL_ID) }
+    }
+
+    open suspend fun getSyncedAlbumIds(): Set<String> {
+        val encoded = context.secureDataStore.data.first()[KEY_SYNCED_ALBUM_IDS] ?: return emptySet()
+        val raw = runCatching { decrypt(encoded) }.getOrNull().orEmpty()
+        if (raw.isBlank()) return emptySet()
+        return raw.split('\n').filter { it.isNotBlank() }.toSet()
+    }
+
+    open suspend fun setSyncedAlbumIds(ids: Set<String>) {
+        context.secureDataStore.edit { prefs ->
+            if (ids.isEmpty()) {
+                prefs.remove(KEY_SYNCED_ALBUM_IDS)
+            } else {
+                prefs[KEY_SYNCED_ALBUM_IDS] = encrypt(ids.joinToString("\n"))
+            }
+        }
     }
 
     suspend fun clear() {

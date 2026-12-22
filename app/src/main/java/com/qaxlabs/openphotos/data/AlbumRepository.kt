@@ -63,21 +63,28 @@ class AlbumRepository @Inject constructor(
         val refs = mediaIds.map { mediaId ->
             ItemAlbumCrossRef(albumId = albumId, mediaId = mediaId)
         }
-        albumDao.insertCrossRefs(refs)
+        refs.chunked(500).forEach { chunk ->
+            albumDao.insertCrossRefs(chunk)
+        }
 
         val album = albumDao.getAlbumById(albumId)
         if (album != null && album.coverMediaId.isNullOrEmpty() && mediaIds.isNotEmpty()) {
-            albumDao.insertAlbum(album.copy(coverMediaId = mediaIds.first()))
+            albumDao.updateCoverMediaId(albumId, mediaIds.first())
         }
 
         indexRepository.pushFullSnapshot()
     }
 
     /**
-     * Removes a media item from an album.
+     * Removes a media item from an album and refreshes the cover if needed.
      */
     suspend fun removeMediaFromAlbum(albumId: String, mediaId: String) = withContext(Dispatchers.IO) {
         albumDao.removeCrossRef(albumId, mediaId)
+        val album = albumDao.getAlbumById(albumId)
+        if (album != null && album.coverMediaId == mediaId) {
+            val nextCover = albumDao.getMediaForAlbum(albumId).firstOrNull()?.media?.id
+            albumDao.updateCoverMediaId(albumId, nextCover)
+        }
         indexRepository.pushFullSnapshot()
     }
 

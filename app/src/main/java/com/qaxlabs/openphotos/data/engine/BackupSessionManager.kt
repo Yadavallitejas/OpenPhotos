@@ -93,7 +93,8 @@ class BackupSessionManager @Inject constructor(
 
         val session = backupTaskDao.createOrAppendUserSessionTransaction(
             candidateMediaList = candidates,
-            priority = 0, // P0_USER_SELECTED
+            priority = BackupPriority.P0_USER_SELECTED,
+            prioritizeToTop = true,
         )
 
         triggerExecution(bypassWifiOnly = true)
@@ -101,19 +102,28 @@ class BackupSessionManager @Inject constructor(
     }
 
     /**
-     * Starts a backup session directly from unified gallery [mediaIds] in a single batched update.
+     * Starts or prioritizes a backup session directly from unified gallery [mediaIds].
+     * When [prioritizeToTop] is true, selected or re-tapped items jump to the front of the queue
+     * ahead of bulk Backup All items while leaving the rest of the queue intact.
      */
-    suspend fun startBackupForMediaIds(mediaIds: List<String>): BackupSessionEntity? = withContext(Dispatchers.IO) {
+    suspend fun startBackupForMediaIds(
+        mediaIds: List<String>,
+        prioritizeToTop: Boolean = true,
+        priority: Int = BackupPriority.P0_USER_SELECTED,
+    ): BackupSessionEntity? = withContext(Dispatchers.IO) {
         val idSet = mediaIds.toHashSet()
-        val snapshot = unifiedMediaDao.getAllMediaSnapshot()
+        val snapshotById = unifiedMediaDao.getAllMediaSnapshot().associateBy { it.media.id }
         val candidates = mutableListOf<BackupTaskDao.CandidateMedia>()
         val idsToMarkPending = mutableListOf<String>()
 
-        for (rel in snapshot) {
-            if (rel.media.id !in idSet) continue
+        for (mediaId in mediaIds) {
+            if (!idSet.contains(mediaId)) continue
+            val rel = snapshotById[mediaId] ?: continue
             if (rel.remoteMetadata != null && rel.remoteMetadata.telegramMessageId != 0L) continue
             if (rel.localMetadata == null) continue
-            if (rel.media.backupStatus != BackupStatus.PENDING_BACKUP.name) {
+            if (rel.media.backupStatus != BackupStatus.PENDING_BACKUP.name &&
+                rel.media.backupStatus != BackupStatus.UPLOADING.name
+            ) {
                 idsToMarkPending.add(rel.media.id)
             }
             candidates.add(BackupTaskDao.CandidateMedia(mediaId = rel.media.id, sizeBytes = rel.media.sizeBytes))
@@ -126,7 +136,8 @@ class BackupSessionManager @Inject constructor(
 
         val session = backupTaskDao.createOrAppendUserSessionTransaction(
             candidateMediaList = candidates,
-            priority = 0,
+            priority = priority,
+            prioritizeToTop = prioritizeToTop,
         )
         triggerExecution(bypassWifiOnly = true)
         session
@@ -134,6 +145,7 @@ class BackupSessionManager @Inject constructor(
 
     /**
      * Backs up all unbacked-up local items (Google Photos "Back up all" / "Back up now" action).
+     * Scheduled at lower bulk priority so individual photos tapped later jump to the top.
      */
     suspend fun backupAllLocalPending(): BackupSessionEntity? = withContext(Dispatchers.IO) {
         val all = unifiedMediaDao.getAllMediaSnapshot()
@@ -144,7 +156,11 @@ class BackupSessionManager @Inject constructor(
         }.map { it.media.id }
 
         if (unbackedIds.isEmpty()) return@withContext null
-        startBackupForMediaIds(unbackedIds)
+        startBackupForMediaIds(
+            mediaIds = unbackedIds,
+            prioritizeToTop = false,
+            priority = BackupPriority.P2_RECENT_MEDIA,
+        )
     }
 
     suspend fun retryTask(taskId: String) = withContext(Dispatchers.IO) {

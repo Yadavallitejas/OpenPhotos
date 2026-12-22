@@ -303,7 +303,7 @@ fun GalleryDetailScreen(
                                         )
                                     }
                                 }
-                                currentItem.backupStatus == BackupStatus.UPLOADING || currentItem.backupStatus == BackupStatus.PENDING_BACKUP -> {
+                                currentItem.backupStatus == BackupStatus.UPLOADING -> {
                                     Box(
                                         modifier = Modifier.size(48.dp),
                                         contentAlignment = Alignment.Center,
@@ -312,6 +312,15 @@ fun GalleryDetailScreen(
                                             color = Color.White,
                                             strokeWidth = 2.dp,
                                             modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                                currentItem.backupStatus == BackupStatus.PENDING_BACKUP -> {
+                                    IconButton(onClick = { vm.backupItem(currentItem.indexId) }) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CloudUpload,
+                                            contentDescription = "Queued — tap to upload next",
+                                            tint = MaterialTheme.colorScheme.primary,
                                         )
                                     }
                                 }

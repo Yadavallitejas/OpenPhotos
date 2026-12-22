@@ -74,6 +74,7 @@ class AdaptiveUploadScheduler @Inject constructor(
     private val vaultChannelRepository: VaultChannelRepository,
     private val constraintChecker: DeviceConstraintChecker,
     private val workScheduler: WorkScheduler,
+    private val notificationHelper: BackupNotificationHelper,
     @ApplicationContext private val context: Context,
 ) {
     companion object {
@@ -208,12 +209,22 @@ class AdaptiveUploadScheduler @Inject constructor(
             _waitingReason.value = null
             var executedCount = 0
             var realUploadsCount = 0
+            var lastSessionId: String? = null
             val pendingIndexIds = mutableListOf<String>()
 
             try {
                 while (true) {
                     val activeSession = backupTaskDao.getActiveSession()
-                    if (activeSession?.status == "PAUSED") break
+                    if (activeSession?.status == "PAUSED") {
+                        notificationHelper.showProgress(
+                            filename = null,
+                            completed = activeSession.completedItems,
+                            total = activeSession.totalItems,
+                            waitingReason = "Backup paused",
+                            force = true,
+                        )
+                        break
+                    }
 
                     val canContinueNetwork = if (bypassWifiOnly) {
                         constraintChecker.isAnyInternetConnected()
@@ -222,67 +233,86 @@ class AdaptiveUploadScheduler @Inject constructor(
                     }
                     if (!canContinueNetwork) {
                         _waitingReason.value = if (!bypassWifiOnly) "Waiting for Wi-Fi" else "Waiting for internet connection"
+                        activeSession?.let {
+                            notificationHelper.showProgress(
+                                filename = null,
+                                completed = it.completedItems,
+                                total = it.totalItems,
+                                waitingReason = _waitingReason.value,
+                                force = true,
+                            )
+                        }
                         break
                     }
                     if (!bypassWifiOnly && !constraintChecker.isBatteryAllowed()) {
                         _waitingReason.value = "Paused due to low battery / Battery Saver"
+                        activeSession?.let {
+                            notificationHelper.showProgress(
+                                filename = null,
+                                completed = it.completedItems,
+                                total = it.totalItems,
+                                waitingReason = _waitingReason.value,
+                                force = true,
+                            )
+                        }
                         break
                     }
 
+                    // Always pick the single highest-priority task so urgently tapped items jump to the front immediately
                     val now = System.currentTimeMillis()
-                    val pendingTasks = backupTaskDao.getPendingTasks(now, BATCH_SIZE)
-                    if (pendingTasks.isEmpty()) break
+                    val task = backupTaskDao.getPendingTasks(now, 1).firstOrNull() ?: break
+                    lastSessionId = task.sessionId
 
-                    var hitGlobalPause = false
-                    for (task in pendingTasks) {
-                        val currentSession = backupTaskDao.getSession(task.sessionId)
-                        if (currentSession?.status == "PAUSED" || currentSession?.status == "CANCELLED") {
-                            hitGlobalPause = true
+                    val currentSession = backupTaskDao.getSession(task.sessionId)
+                    if (currentSession?.status == "PAUSED" || currentSession?.status == "CANCELLED") {
+                        break
+                    }
+
+                    when (executeSingleTask(task, vaultChatId, bypassWifiOnly)) {
+                        TaskOutcome.SUCCESS_UPLOADED -> {
+                            executedCount++
+                            realUploadsCount++
+                            cleanUploadsSinceSlowdown++
+                            if (pacingMultiplier > 1 && cleanUploadsSinceSlowdown >= 25) {
+                                pacingMultiplier = (pacingMultiplier / 2).coerceAtLeast(1)
+                                cleanUploadsSinceSlowdown = 0
+                            }
+                            pendingIndexIds.add(task.mediaId)
+                            if (pendingIndexIds.size >= INDEX_PUSH_INTERVAL) {
+                                val deltaBatch = pendingIndexIds.toList()
+                                pendingIndexIds.clear()
+                                runCatching { indexRepository.pushIndex(deltaBatch) }
+                            }
+                            val jitter = kotlin.random.Random.nextLong(0L, PACING_JITTER_MS)
+                            val delayMs = if (realUploadsCount % COOLDOWN_EVERY_N_UPLOADS == 0) {
+                                BATCH_COOLDOWN_MS * pacingMultiplier + jitter * 4L
+                            } else {
+                                BASE_UPLOAD_PACING_MS * pacingMultiplier + jitter
+                            }
+                            delay(delayMs)
+                        }
+                        TaskOutcome.SUCCESS_DEDUPLICATED -> {
+                            executedCount++
+                            pendingIndexIds.add(task.mediaId)
+                            if (pendingIndexIds.size >= INDEX_PUSH_INTERVAL) {
+                                val deltaBatch = pendingIndexIds.toList()
+                                pendingIndexIds.clear()
+                                runCatching { indexRepository.pushIndex(deltaBatch) }
+                            }
+                        }
+                        TaskOutcome.SKIP_AND_CONTINUE -> Unit
+                        TaskOutcome.GLOBAL_PAUSE -> {
+                            val summary = backupTaskDao.getSessionProgressSummary(task.sessionId)
+                            notificationHelper.showProgress(
+                                filename = null,
+                                completed = summary.completedCount,
+                                total = summary.totalCount,
+                                waitingReason = _waitingReason.value ?: "Backup paused",
+                                force = true,
+                            )
                             break
                         }
-
-                        when (executeSingleTask(task, vaultChatId, bypassWifiOnly)) {
-                            TaskOutcome.SUCCESS_UPLOADED -> {
-                                executedCount++
-                                realUploadsCount++
-                                cleanUploadsSinceSlowdown++
-                                if (pacingMultiplier > 1 && cleanUploadsSinceSlowdown >= 25) {
-                                    pacingMultiplier = (pacingMultiplier / 2).coerceAtLeast(1)
-                                    cleanUploadsSinceSlowdown = 0
-                                }
-                                pendingIndexIds.add(task.mediaId)
-                                if (pendingIndexIds.size >= INDEX_PUSH_INTERVAL) {
-                                    val deltaBatch = pendingIndexIds.toList()
-                                    pendingIndexIds.clear()
-                                    runCatching { indexRepository.pushIndex(deltaBatch) }
-                                }
-                                val jitter = kotlin.random.Random.nextLong(0L, PACING_JITTER_MS)
-                                val delayMs = if (realUploadsCount % COOLDOWN_EVERY_N_UPLOADS == 0) {
-                                    BATCH_COOLDOWN_MS * pacingMultiplier + jitter * 4L
-                                } else {
-                                    BASE_UPLOAD_PACING_MS * pacingMultiplier + jitter
-                                }
-                                delay(delayMs)
-                            }
-                            TaskOutcome.SUCCESS_DEDUPLICATED -> {
-                                executedCount++
-                                pendingIndexIds.add(task.mediaId)
-                                if (pendingIndexIds.size >= INDEX_PUSH_INTERVAL) {
-                                    val deltaBatch = pendingIndexIds.toList()
-                                    pendingIndexIds.clear()
-                                    runCatching { indexRepository.pushIndex(deltaBatch) }
-                                }
-                            }
-                            TaskOutcome.SKIP_AND_CONTINUE -> {
-                                continue
-                            }
-                            TaskOutcome.GLOBAL_PAUSE -> {
-                                hitGlobalPause = true
-                                break
-                            }
-                        }
                     }
-                    if (hitGlobalPause) break
                 }
             } finally {
                 if (pendingIndexIds.isNotEmpty()) {
@@ -291,6 +321,13 @@ class AdaptiveUploadScheduler @Inject constructor(
                     runCatching { indexRepository.pushIndex(deltaBatch) }
                 }
                 _activeUploadProgress.value = null
+                val sid = lastSessionId ?: backupTaskDao.getActiveSession()?.sessionId
+                if (sid != null) {
+                    val finalSummary = backupTaskDao.getSessionProgressSummary(sid)
+                    if (finalSummary.pendingCount == 0 && executedCount > 0) {
+                        notificationHelper.showCompleted(finalSummary.completedCount, finalSummary.failedCount)
+                    }
+                }
             }
 
             executedCount
@@ -343,11 +380,20 @@ class AdaptiveUploadScheduler @Inject constructor(
         var extraTempCacheToDelete: String? = null
         unifiedMediaDao.updateBackupStatus(relation.media.id, BackupStatus.UPLOADING.name)
         backupTaskDao.updateTaskState(task.taskId, "UPLOADING")
+        val initialSummary = backupTaskDao.getSessionProgressSummary(task.sessionId)
         _activeUploadProgress.value = ActiveUploadProgress(
             mediaId = relation.media.id,
             filename = relation.media.filename,
             bytesUploaded = 0L,
             totalBytes = relation.media.sizeBytes,
+        )
+        notificationHelper.showProgress(
+            filename = relation.media.filename,
+            completed = initialSummary.completedCount,
+            total = initialSummary.totalCount,
+            bytesUploaded = 0L,
+            totalBytes = relation.media.sizeBytes,
+            force = true,
         )
 
         var thumbFileToDelete: File? = null
@@ -408,6 +454,8 @@ class AdaptiveUploadScheduler @Inject constructor(
                     chatId = chatId,
                     uploadPath = uploadPath,
                     inputThumbnail = inputThumbnail,
+                    sessionCompleted = initialSummary.completedCount,
+                    sessionTotal = initialSummary.totalCount,
                 )
             } catch (firstError: Exception) {
                 if (firstError is TelegramException && (isFloodWaitError(firstError.code, firstError.message) || isAccountRestrictionError(firstError.code, firstError.message))) {
@@ -434,6 +482,8 @@ class AdaptiveUploadScheduler @Inject constructor(
                         chatId = chatId,
                         uploadPath = cachedFallback.first,
                         inputThumbnail = null,
+                        sessionCompleted = initialSummary.completedCount,
+                        sessionTotal = initialSummary.totalCount,
                     )
                 } else if (inputThumbnail != null) {
                     sendDocumentAndAwaitResult(
@@ -444,6 +494,8 @@ class AdaptiveUploadScheduler @Inject constructor(
                         chatId = chatId,
                         uploadPath = uploadPath,
                         inputThumbnail = null,
+                        sessionCompleted = initialSummary.completedCount,
+                        sessionTotal = initialSummary.totalCount,
                     )
                 } else {
                     throw firstError
@@ -563,6 +615,8 @@ class AdaptiveUploadScheduler @Inject constructor(
         chatId: Long,
         uploadPath: String,
         inputThumbnail: TdApi.InputThumbnail?,
+        sessionCompleted: Int,
+        sessionTotal: Int,
     ): TdApi.UpdateMessageSendSucceeded = coroutineScope {
         val inputContent = TdApi.InputMessageDocument(
             TdApi.InputFileLocal(uploadPath),
@@ -594,6 +648,13 @@ class AdaptiveUploadScheduler @Inject constructor(
                             _activeUploadProgress.value = ActiveUploadProgress(
                                 mediaId = mediaId,
                                 filename = filename,
+                                bytesUploaded = uploaded,
+                                totalBytes = total,
+                            )
+                            notificationHelper.showProgress(
+                                filename = filename,
+                                completed = sessionCompleted,
+                                total = sessionTotal,
                                 bytesUploaded = uploaded,
                                 totalBytes = total,
                             )

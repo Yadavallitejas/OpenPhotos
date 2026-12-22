@@ -180,14 +180,23 @@ fun GalleryScreen(
                     android.Manifest.permission.READ_MEDIA_IMAGES,
                     android.Manifest.permission.READ_MEDIA_VIDEO,
                     android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+                    android.Manifest.permission.POST_NOTIFICATIONS,
                 )
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
                     android.Manifest.permission.READ_MEDIA_IMAGES,
                     android.Manifest.permission.READ_MEDIA_VIDEO,
+                    android.Manifest.permission.POST_NOTIFICATIONS,
                 )
                 else -> arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
             }
             permissionLauncher.launch(permissionsToRequest)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            permissionLauncher.launch(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS))
         }
     }
 

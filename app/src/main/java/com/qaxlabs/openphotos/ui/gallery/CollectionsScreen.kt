@@ -25,8 +25,10 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhotoAlbum
 import androidx.compose.material.icons.filled.RestoreFromTrash
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
+import com.qaxlabs.openphotos.data.SyncState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +72,12 @@ fun CollectionsScreen(
     val trashedItems by vm.trashedItems.collectAsStateWithLifecycle()
     val albums by vm.allAlbums.collectAsStateWithLifecycle()
     val deviceFolders by vm.deviceFolders.collectAsStateWithLifecycle()
+    val syncState by vm.syncState.collectAsStateWithLifecycle()
+    val isRefreshing by vm.isRefreshing.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        vm.syncIfStale()
+    }
 
     var showCreateDialog by remember { mutableStateOf(false) }
     var newAlbumTitle by remember { mutableStateOf("") }
@@ -123,6 +131,22 @@ fun CollectionsScreen(
                     )
                 },
                 actions = {
+                    IconButton(
+                        onClick = { vm.refreshLibrary() },
+                        enabled = !isRefreshing && syncState !is SyncState.Syncing,
+                    ) {
+                        if (isRefreshing || syncState is SyncState.Syncing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.Sync,
+                                contentDescription = "Sync albums and cloud library",
+                            )
+                        }
+                    }
                     TextButton(onClick = { showCreateDialog = true }) {
                         Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))

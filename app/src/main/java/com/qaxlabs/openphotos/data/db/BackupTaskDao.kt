@@ -53,6 +53,9 @@ interface BackupTaskDao {
     @Query("SELECT * FROM backup_tasks WHERE state IN ('QUEUED', 'FLOOD_WAIT') AND nextAttemptTimestamp <= :currentTime ORDER BY priority ASC, createdAt ASC LIMIT :limit")
     suspend fun getPendingTasks(currentTime: Long, limit: Int = 20): List<BackupTaskEntity>
 
+    @Query("SELECT MIN(priority) FROM backup_tasks WHERE state IN ('QUEUED', 'FLOOD_WAIT')")
+    suspend fun getMinPendingPriority(): Int?
+
     @Query("""
         SELECT * FROM backup_tasks
         WHERE sessionId = :sessionId
@@ -117,11 +120,12 @@ interface BackupTaskDao {
         updatedAt: Long = System.currentTimeMillis(),
     )
 
-    @Query("UPDATE backup_tasks SET sessionId = :sessionId, state = 'QUEUED', priority = :priority, lastError = NULL, nextAttemptTimestamp = 0, retryCount = 0, updatedAt = :updatedAt WHERE taskId = :taskId")
+    @Query("UPDATE backup_tasks SET sessionId = :sessionId, state = 'QUEUED', priority = :priority, lastError = NULL, nextAttemptTimestamp = 0, retryCount = 0, createdAt = :createdAt, updatedAt = :updatedAt WHERE taskId = :taskId")
     suspend fun resetTaskForSession(
         taskId: String,
         sessionId: String,
         priority: Int,
+        createdAt: Long = System.currentTimeMillis(),
         updatedAt: Long = System.currentTimeMillis(),
     )
 
@@ -161,11 +165,14 @@ interface BackupTaskDao {
 
     /**
      * Atomically reconciles sessions and appends deduplicated user backup tasks.
+     * When [prioritizeToTop] is true, any existing non-uploading tasks for [candidateMediaList]
+     * are promoted ahead of all currently queued tasks so they upload immediately next.
      */
     @Transaction
     suspend fun createOrAppendUserSessionTransaction(
         candidateMediaList: List<CandidateMedia>,
         priority: Int,
+        prioritizeToTop: Boolean = false,
         now: Long = System.currentTimeMillis(),
     ): BackupSessionEntity {
         // 1. Reconcile active/paused sessions (ensure exactly one primary session)
@@ -194,41 +201,60 @@ interface BackupTaskDao {
             newSession
         }
 
-        // 2. Query existing tasks in chunks for deduplication & failure reset (avoids SQLite 999 bind limit)
+        val effectivePriority = if (prioritizeToTop) {
+            val currentMin = getMinPendingPriority() ?: 0
+            minOf(-1, currentMin - 1)
+        } else {
+            priority
+        }
+
+        // 2. Query existing tasks in chunks for deduplication & priority promotion
         val candidateMediaIds = candidateMediaList.map { it.mediaId }
         val existingTasks = getTasksForMediaIdsChunked(candidateMediaIds).associateBy { it.mediaId }
 
         val tasksToInsert = mutableListOf<BackupTaskEntity>()
 
-        for (candidate in candidateMediaList) {
+        for ((index, candidate) in candidateMediaList.withIndex()) {
+            val itemOrderTs = now + index
             val existing = existingTasks[candidate.mediaId]
             if (existing != null) {
-                when (existing.state) {
-                    "COMPLETED", "UPLOADING", "QUEUED", "FLOOD_WAIT", "PAUSED", "ACCOUNT_RESTRICTED" -> {
-                        // Skip candidate item — already active or backed up
-                        continue
-                    }
-                    "FAILED", "CANCELLED" -> {
-                        // Reset failed/cancelled task and attach to the active session
-                        resetTaskForSession(
-                            taskId = existing.taskId,
-                            sessionId = primarySession.sessionId,
-                            priority = priority,
-                            updatedAt = now,
-                        )
+                if (existing.state == "UPLOADING") {
+                    continue
+                }
+                if (prioritizeToTop) {
+                    resetTaskForSession(
+                        taskId = existing.taskId,
+                        sessionId = primarySession.sessionId,
+                        priority = effectivePriority,
+                        createdAt = itemOrderTs,
+                        updatedAt = now,
+                    )
+                } else {
+                    when (existing.state) {
+                        "COMPLETED", "QUEUED", "FLOOD_WAIT", "PAUSED", "ACCOUNT_RESTRICTED" -> {
+                            continue
+                        }
+                        "FAILED", "CANCELLED" -> {
+                            resetTaskForSession(
+                                taskId = existing.taskId,
+                                sessionId = primarySession.sessionId,
+                                priority = effectivePriority,
+                                createdAt = itemOrderTs,
+                                updatedAt = now,
+                            )
+                        }
                     }
                 }
             } else {
-                // New task
                 tasksToInsert.add(
                     BackupTaskEntity(
                         taskId = UUID.randomUUID().toString(),
                         mediaId = candidate.mediaId,
                         sessionId = primarySession.sessionId,
-                        priority = priority,
+                        priority = effectivePriority,
                         state = "QUEUED",
                         totalBytes = candidate.sizeBytes,
-                        createdAt = now,
+                        createdAt = itemOrderTs,
                         updatedAt = now,
                     )
                 )

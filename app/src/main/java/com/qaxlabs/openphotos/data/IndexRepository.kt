@@ -74,6 +74,17 @@ class IndexRepository @Inject constructor(
     private val pushMutex = Mutex()
     private val syncMutex = Mutex()
 
+    @Volatile
+    private var lastSyncFinishedAtMs: Long = 0L
+
+    /**
+     * Syncs from Telegram only if [maxAgeMs] has elapsed since the last completed sync.
+     */
+    suspend fun syncIfStale(maxAgeMs: Long = 30_000L) {
+        if (System.currentTimeMillis() - lastSyncFinishedAtMs < maxAgeMs) return
+        syncFromRemote()
+    }
+
     /**
      * Pulls the remote index (V1 or V2 + journal deltas) from the Telegram vault channel
      * and merges it cleanly into Room WITHOUT wiping local device media.
@@ -87,7 +98,8 @@ class IndexRepository @Inject constructor(
                 val discovered = scanForIndexAndJournals(chatId)
 
                 val mergedEntries = LinkedHashMap<String, VaultIndexEntryV2>()
-                val restoredAlbums = mutableListOf<VaultIndexAlbumEntry>()
+                val restoredAlbums = LinkedHashMap<String, VaultIndexAlbumEntry>()
+                val explicitDeletedAlbums = HashSet<String>()
                 var snapshotSeq = 0L
 
                 val indexMessage = discovered.snapshotMessage
@@ -104,7 +116,9 @@ class IndexRepository @Inject constructor(
                                 mergedEntries[entry.id] = entry
                             }
                         }
-                        restoredAlbums.addAll(v2.albums)
+                        v2.albums.forEach { albumEntry ->
+                            restoredAlbums[albumEntry.id] = albumEntry
+                        }
                     } else {
                         val v1 = json.decodeFromString<VaultIndex>(jsonText)
                         v1.files.forEach { entry ->
@@ -136,41 +150,102 @@ class IndexRepository @Inject constructor(
                         delta.deletedFileIds.forEach { deletedId ->
                             mergedEntries.remove(deletedId)
                         }
+                        delta.albums.forEach { albumEntry ->
+                            restoredAlbums[albumEntry.id] = albumEntry
+                            explicitDeletedAlbums.remove(albumEntry.id)
+                        }
+                        delta.deletedAlbumIds.forEach { deletedAlbumId ->
+                            restoredAlbums.remove(deletedAlbumId)
+                            explicitDeletedAlbums.add(deletedAlbumId)
+                        }
                     }
-                }
-
-                // Restore albums
-                for (albumEntry in restoredAlbums) {
-                    val createdMillis = runCatching { Instant.parse(albumEntry.createdAt).toEpochMilli() }
-                        .getOrDefault(System.currentTimeMillis())
-                    albumDao.insertAlbum(
-                        AlbumEntity(
-                            albumId = albumEntry.id,
-                            title = albumEntry.title,
-                            createdAt = createdMillis,
-                            coverMediaId = albumEntry.coverIndexId,
-                        )
-                    )
                 }
 
                 // Clean up any invalid/ghost remote records from earlier versions before merging
                 unifiedMediaDao.deleteInvalidRemoteMetadata()
                 unifiedMediaDao.deleteOrphanedGhostRemoteItems()
 
-                // Merge remote entries into Room while preserving valid local device copies
+                // Merge remote entries into Room first so MediaEntity rows & ID mappings exist before album cross-refs
                 val legacyEntities = mutableListOf<UploadedItemEntity>()
-                val albumCrossRefs = mutableListOf<ItemAlbumCrossRef>()
+                val remoteIdToLocalTargetId = HashMap<String, String>(mergedEntries.size)
+                val syncedMediaAlbums = LinkedHashMap<String, List<String>>(mergedEntries.size)
 
                 for (entry in mergedEntries.values) {
                     val mergedId = mergeRemoteEntryIntoRoom(entry, chatId)
+                    remoteIdToLocalTargetId[entry.id] = mergedId
+                    syncedMediaAlbums[mergedId] = entry.albums
                     legacyEntities.add(entry.toLegacyEntity(chatId, mergedId))
-                    entry.albums.forEach { albumId ->
-                        albumCrossRefs.add(ItemAlbumCrossRef(albumId = albumId, mediaId = mergedId))
+                }
+
+                // Reconcile albums across devices (insert/rename/delete without touching unsynced local-only drafts)
+                val hasRemoteIndexState = indexMessage != null || parsedDeltas.isNotEmpty()
+                val previouslySyncedAlbumIds = secureStore.getSyncedAlbumIds()
+                if (hasRemoteIndexState) {
+                    val remoteDeletedAlbums = explicitDeletedAlbums + (previouslySyncedAlbumIds - restoredAlbums.keys)
+                    if (remoteDeletedAlbums.isNotEmpty()) {
+                        remoteDeletedAlbums.toList().chunked(500).forEach { chunk ->
+                            runCatching { albumDao.deleteAlbumsByIds(chunk) }
+                        }
+                    }
+
+                    for (albumEntry in restoredAlbums.values) {
+                        val createdMillis = runCatching { Instant.parse(albumEntry.createdAt).toEpochMilli() }
+                            .getOrDefault(System.currentTimeMillis())
+                        val rawCover = albumEntry.coverIndexId
+                        val resolvedCover = rawCover?.let { coverId ->
+                            remoteIdToLocalTargetId[coverId]
+                                ?: coverId.takeIf { unifiedMediaDao.getById(it) != null }
+                        }
+                        albumDao.insertAlbum(
+                            AlbumEntity(
+                                albumId = albumEntry.id,
+                                title = albumEntry.title,
+                                createdAt = createdMillis,
+                                coverMediaId = resolvedCover,
+                            )
+                        )
+                    }
+                    secureStore.setSyncedAlbumIds(restoredAlbums.keys)
+                }
+
+                // Reconcile album memberships safely without violating foreign keys
+                val validAlbumIds = albumDao.getAllAlbums().map { it.albumId }.toHashSet()
+                val crossRefsToInsert = mutableListOf<ItemAlbumCrossRef>()
+                for ((mergedMediaId, remoteAlbumIds) in syncedMediaAlbums) {
+                    val desiredRemoteAlbumIds = remoteAlbumIds.filter { it in validAlbumIds }.toSet()
+                    if (previouslySyncedAlbumIds.isNotEmpty()) {
+                        val existingRefs = albumDao.getCrossRefsForMedia(mergedMediaId)
+                        val staleAlbumIds = existingRefs
+                            .map { it.albumId }
+                            .filter { it in previouslySyncedAlbumIds && it !in desiredRemoteAlbumIds }
+                        if (staleAlbumIds.isNotEmpty()) {
+                            staleAlbumIds.chunked(500).forEach { chunk ->
+                                runCatching { albumDao.removeCrossRefsForMediaInAlbums(mergedMediaId, chunk) }
+                            }
+                        }
+                    }
+                    desiredRemoteAlbumIds.forEach { albumId ->
+                        crossRefsToInsert.add(ItemAlbumCrossRef(albumId = albumId, mediaId = mergedMediaId))
                     }
                 }
 
-                if (albumCrossRefs.isNotEmpty()) {
-                    runCatching { albumDao.insertCrossRefs(albumCrossRefs) }
+                if (crossRefsToInsert.isNotEmpty()) {
+                    crossRefsToInsert.chunked(500).forEach { chunk ->
+                        runCatching { albumDao.insertCrossRefs(chunk) }
+                    }
+                }
+
+                // Ensure any restored album with items has a valid local coverMediaId
+                if (hasRemoteIndexState) {
+                    for (album in albumDao.getAllAlbums()) {
+                        val hasValidCover = album.coverMediaId != null && unifiedMediaDao.getById(album.coverMediaId) != null
+                        if (!hasValidCover) {
+                            val firstItemId = albumDao.getMediaForAlbum(album.albumId).firstOrNull()?.media?.id
+                            if (firstItemId != null) {
+                                albumDao.updateCoverMediaId(album.albumId, firstItemId)
+                            }
+                        }
+                    }
                 }
 
                 // Sync legacy UploadedItemDao cleanly
@@ -186,7 +261,8 @@ class IndexRepository @Inject constructor(
                 }
 
                 val totalCount = mergedEntries.size + orphansCount
-                Log.i(TAG, "Synced $totalCount cloud items (index=${mergedEntries.size}, orphans=$orphansCount)")
+                lastSyncFinishedAtMs = System.currentTimeMillis()
+                Log.i(TAG, "Synced $totalCount cloud items, ${restoredAlbums.size} albums (index=${mergedEntries.size}, orphans=$orphansCount)")
                 _syncState.value = SyncState.Done(totalCount)
             } catch (e: Exception) {
                 Log.e(TAG, "syncFromRemote failed", e)
@@ -282,7 +358,10 @@ class IndexRepository @Inject constructor(
 
                 if (journalEngine.shouldCompacting() || secureStore.getIndexMessageId() == null) {
                     val relations = unifiedMediaDao.getAllMediaSnapshot()
-                    journalEngine.createAndPushSnapshot(relations)
+                    val snapshot = journalEngine.createAndPushSnapshot(relations)
+                    if (snapshot != null) {
+                        secureStore.setSyncedAlbumIds(snapshot.albums.map { it.id }.toSet())
+                    }
                 } else {
                     val relations = if (!deltaMediaIds.isNullOrEmpty()) {
                         unifiedMediaDao.getByIdsChunked(deltaMediaIds)
@@ -291,6 +370,14 @@ class IndexRepository @Inject constructor(
                     }
                     val crossRefs = runCatching { albumDao.getAllCrossRefs() }.getOrDefault(emptyList())
                     val albumsByMediaId = crossRefs.groupBy({ it.mediaId }, { it.albumId })
+                    val albumEntries = runCatching { albumDao.getAllAlbums() }.getOrDefault(emptyList()).map { album ->
+                        VaultIndexAlbumEntry(
+                            id = album.albumId,
+                            title = album.title,
+                            createdAt = Instant.ofEpochMilli(album.createdAt).toString(),
+                            coverIndexId = album.coverMediaId,
+                        )
+                    }
                     val entries = relations
                         .filter { (it.remoteMetadata?.telegramMessageId ?: 0L) != 0L }
                         .map { rel ->
@@ -314,8 +401,8 @@ class IndexRepository @Inject constructor(
                                 durationMs = rel.media.durationMs,
                             )
                         }
-                    if (entries.isNotEmpty()) {
-                        journalEngine.appendDelta(added = entries)
+                    if (entries.isNotEmpty() || albumEntries.isNotEmpty()) {
+                        journalEngine.appendDelta(added = entries, albums = albumEntries)
                     }
                 }
             } catch (e: Exception) {
@@ -331,7 +418,10 @@ class IndexRepository @Inject constructor(
         pushMutex.withLock {
             try {
                 val relations = unifiedMediaDao.getAllMediaSnapshot()
-                journalEngine.createAndPushSnapshot(relations)
+                val snapshot = journalEngine.createAndPushSnapshot(relations)
+                if (snapshot != null) {
+                    secureStore.setSyncedAlbumIds(snapshot.albums.map { it.id }.toSet())
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "pushFullSnapshot failed (non-fatal)", e)
             }
@@ -348,22 +438,51 @@ class IndexRepository @Inject constructor(
         var v1Snapshot: TdApi.Message? = null
         val journals = mutableListOf<TdApi.Message>()
 
-        // Check cached index message first
-        val cachedId = secureStore.getIndexMessageId()
-        if (cachedId != null) {
-            val message = runCatching {
-                client.send(TdApi.GetMessage(chatId, cachedId)) as TdApi.Message
-            }.getOrNull()
-            val docName = (message?.content as? TdApi.MessageDocument)?.document?.fileName
-            if (message != null && docName != null) {
-                if (docName == VaultIndexV2Spec.V2_INDEX_FILENAME) v2Snapshot = message
-                else if (docName == VaultIndex.INDEX_FILENAME || docName == VaultIndexV2Spec.V1_INDEX_FILENAME) v1Snapshot = message
-            } else {
-                secureStore.clearIndexMessageId()
+        // 1. Check pinned snapshot message (works even in channels with 50k+ photos)
+        val pinnedMessage = runCatching {
+            client.send(TdApi.GetChatPinnedMessage(chatId)) as TdApi.Message
+        }.getOrNull()
+        val pinnedDocName = (pinnedMessage?.content as? TdApi.MessageDocument)?.document?.fileName
+        if (pinnedMessage != null && pinnedDocName == VaultIndexV2Spec.V2_INDEX_FILENAME) {
+            v2Snapshot = pinnedMessage
+        }
+
+        // 2. Check cached index message if pinned lookup missed
+        if (v2Snapshot == null) {
+            val cachedId = secureStore.getIndexMessageId()
+            if (cachedId != null) {
+                val message = runCatching {
+                    client.send(TdApi.GetMessage(chatId, cachedId)) as TdApi.Message
+                }.getOrNull()
+                val docName = (message?.content as? TdApi.MessageDocument)?.document?.fileName
+                if (message != null && docName != null) {
+                    if (docName == VaultIndexV2Spec.V2_INDEX_FILENAME) v2Snapshot = message
+                    else if (docName == VaultIndex.INDEX_FILENAME || docName == VaultIndexV2Spec.V1_INDEX_FILENAME) v1Snapshot = message
+                } else {
+                    secureStore.clearIndexMessageId()
+                }
             }
         }
 
-        // Scan recent history for V2/V1 index + journal deltas
+        // 3. Server-side document search for V2 snapshot (finds edited/old snapshots past 500 messages)
+        if (v2Snapshot == null) {
+            val foundDocs = runCatching {
+                val req = TdApi.SearchChatMessages().also { s ->
+                    s.chatId = chatId
+                    s.query = VaultIndexV2Spec.V2_INDEX_FILENAME
+                    s.fromMessageId = 0L
+                    s.offset = 0
+                    s.limit = 10
+                    s.filter = TdApi.SearchMessagesFilterDocument()
+                }
+                client.send(req) as TdApi.FoundChatMessages
+            }.getOrNull()
+            v2Snapshot = foundDocs?.messages?.firstOrNull { msg ->
+                (msg.content as? TdApi.MessageDocument)?.document?.fileName == VaultIndexV2Spec.V2_INDEX_FILENAME
+            }
+        }
+
+        // 4. Scan recent history for recent journal deltas (and V1 fallback)
         var fromMessageId = 0L
         repeat(5) {
             val historyResult = runCatching {

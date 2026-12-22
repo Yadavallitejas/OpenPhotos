@@ -69,6 +69,8 @@ class VaultIndexJournalEngine @Inject constructor(
         added: List<VaultIndexEntryV2> = emptyList(),
         deletedIds: List<String> = emptyList(),
         updated: List<VaultIndexEntryV2> = emptyList(),
+        albums: List<VaultIndexAlbumEntry> = emptyList(),
+        deletedAlbumIds: List<String> = emptyList(),
     ): Boolean = journalMutex.withLock {
         withContext(Dispatchers.IO) {
             try {
@@ -82,6 +84,8 @@ class VaultIndexJournalEngine @Inject constructor(
                     addedFiles = added,
                     deletedFileIds = deletedIds,
                     updatedFiles = updated,
+                    albums = albums,
+                    deletedAlbumIds = deletedAlbumIds,
                 )
 
                 val jsonText = json.encodeToString(delta)
@@ -185,6 +189,7 @@ class VaultIndexJournalEngine @Inject constructor(
                             it.inputMessageContent = inputDoc
                         }
                         client.send(editReq)
+                        runCatching { client.send(TdApi.PinChatMessage(chatId, cachedMsgId, true, false)) }
                         Log.d(TAG, "Edited V2 snapshot message $cachedMsgId (${entries.size} files, ${albumEntries.size} albums)")
                     } catch (_: Exception) {
                         secureStore.clearIndexMessageId()
@@ -207,7 +212,8 @@ class VaultIndexJournalEngine @Inject constructor(
     private suspend fun sendNewSnapshotMessage(chatId: Long, inputDoc: TdApi.InputMessageDocument) {
         val permId = sendDocumentAndAwait(chatId, inputDoc)
         secureStore.setIndexMessageId(permId)
-        Log.i(TAG, "Sent new V2 index snapshot message permanent ID = $permId")
+        runCatching { client.send(TdApi.PinChatMessage(chatId, permId, true, false)) }
+        Log.i(TAG, "Sent & pinned new V2 index snapshot message permanent ID = $permId")
     }
 
     private suspend fun sendDocumentAndAwait(chatId: Long, inputDoc: TdApi.InputMessageDocument): Long = coroutineScope {

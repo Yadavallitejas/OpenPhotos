@@ -410,6 +410,12 @@ class GalleryViewModel @Inject constructor(
         }
     }
 
+    fun syncIfStale() {
+        viewModelScope.launch {
+            runCatching { indexRepository.syncIfStale() }
+        }
+    }
+
     fun loadNextPage(pageSize: Int = 60) {
         // Room Flow already emits the live unified library; kept for scroll listener compatibility.
     }
@@ -520,16 +526,16 @@ class GalleryViewModel @Inject constructor(
         val ids = _selectedItemIds.value.toList()
         if (ids.isEmpty()) return
         clearSelection()
-        _events.tryEmit(GalleryActionEvent.Message("Queuing ${ids.size} item(s) for Telegram backup"))
+        _events.tryEmit(GalleryActionEvent.Message("Uploading ${ids.size} selected item(s) first…"))
         viewModelScope.launch {
-            backupSessionManager.startBackupForMediaIds(ids)
+            backupSessionManager.startBackupForMediaIds(ids, prioritizeToTop = true)
         }
     }
 
     fun backupItem(indexId: String) {
-        _events.tryEmit(GalleryActionEvent.Message("Backup started"))
+        _events.tryEmit(GalleryActionEvent.Message("Moved to top of backup queue — uploading next"))
         viewModelScope.launch {
-            backupSessionManager.startBackupForMediaIds(listOf(indexId))
+            backupSessionManager.startBackupForMediaIds(listOf(indexId), prioritizeToTop = true)
         }
     }
 

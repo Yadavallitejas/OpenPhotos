@@ -89,4 +89,33 @@ class VaultIndexV2MigrationTest {
         assertEquals(-100888L, entity.telegramChatId)
         assertEquals("sunset.jpg", entity.displayName)
     }
+
+    @Test
+    fun vaultIndexDelta_supportsAlbumsAndBackwardCompatibleDefaults() {
+        val legacyJson = """
+            {"version":2,"sequenceNumber":42,"timestamp":"2026-12-21T10:00:00Z"}
+        """.trimIndent()
+        val parsedLegacy = Json { ignoreUnknownKeys = true }.decodeFromString<VaultIndexDelta>(legacyJson)
+        assertEquals(42L, parsedLegacy.sequenceNumber)
+        assertEquals(0, parsedLegacy.albums.size)
+        assertEquals(0, parsedLegacy.deletedAlbumIds.size)
+
+        val deltaWithAlbums = VaultIndexDelta(
+            sequenceNumber = 43L,
+            albums = listOf(
+                VaultIndexAlbumEntry(
+                    id = "album_trip",
+                    title = "Goa Trip",
+                    createdAt = "2026-12-21T10:05:00Z",
+                    coverIndexId = "local_10",
+                )
+            ),
+            deletedAlbumIds = listOf("album_old"),
+        )
+        val encoded = Json.encodeToString(deltaWithAlbums)
+        val decoded = Json.decodeFromString<VaultIndexDelta>(encoded)
+        assertEquals(1, decoded.albums.size)
+        assertEquals("Goa Trip", decoded.albums[0].title)
+        assertEquals(listOf("album_old"), decoded.deletedAlbumIds)
+    }
 }
