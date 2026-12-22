@@ -1,0 +1,64 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected behavior in OpenPhotos.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug!
+        **Privacy reminder:** Never paste your Telegram `api_id`, `api_hash`, phone number, OTP codes, 2FA password, or personal photos in a public issue.
+        For security vulnerabilities, please follow [SECURITY.md](https://github.com/Yadavallitejas/OpenPhotos/blob/main/SECURITY.md) instead.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise summary of what went wrong.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: List the exact steps needed to reproduce the issue.
+      placeholder: |
+        1. Open the app and go to ...
+        2. Tap on ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: OpenPhotos Version / Commit
+      description: e.g., `v1.0.0`, debug build commit SHA
+      placeholder: v1.0.0
+    validations:
+      required: true
+
+  - type: input
+    id: android_device
+    attributes:
+      label: Android Version & Device
+      description: e.g., Android 15 (API 35), Pixel 8 / Emulator
+      placeholder: Android 14, ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (Redacted)
+      description: Paste any relevant logcat output or stack traces (remove personal paths, phone numbers, and credentials).
+      render: text

@@ -16,12 +16,17 @@ gen/
 out/
 build/
 app/build/
+.cxx/
+captures/
+.externalNativeBuild/
 
 # Gradle files
 .gradle/
-build/
+gradle-app.setting
+!gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
 
-# Local configuration file (sdk path, etc)
+# Local configuration file (SDK path, etc.)
 local.properties
 
 # Android Studio / IntelliJ project files
@@ -30,17 +35,31 @@ local.properties
 *.iws
 *.ipr
 .navigation/
+.fleet/
+*.hprof
 
 # OS generated files
 .DS_Store
 Thumbs.db
+Desktop.ini
 
-# Secrets
+# Secrets, environment files, and signing keys
 .env
+.env.*
+!.env.example
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+*.p12
+*.pfx
+*.pem
+*.key
+google-services.json
+service-account*.json
 
-# Archives and dependencies
+# Archives and temporary files
 *.zip
-
-# Logs and Kotlin temp files
+*.tar.gz
 *.log
 .kotlin/

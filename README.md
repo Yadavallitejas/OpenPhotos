@@ -1,130 +1,307 @@
-# OpenPhotos — Telegram-Backed Photo Vault & Unified Media Gallery
+# OpenPhotos
 
-> **Free, open-source Android application providing a seamless, Google-Photos-style unified gallery and automated backup, backed entirely by your personal Telegram account.**
+**OpenPhotos** is a free, open-source Android application that provides a Google Photos–style unified gallery and automated backup workflow, backed by your personal Telegram account via TDLib.
 
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Android Min SDK](https://img.shields.io/badge/Min%20SDK-26%20(Android%208.0)-brightgreen)](https://developer.android.com)
-[![Android Target SDK](https://img.shields.io/badge/Target%20SDK-35%20(Android%2015)-green)](https://developer.android.com)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Platform: Android](https://img.shields.io/badge/Platform-Android%208.0%2B%20(API%2026%E2%80%9335)-green.svg)
+![Kotlin](https://img.shields.io/badge/Kotlin-2.0.21-7F52FF.svg)
+![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose%20%2F%20Material%203-4285F4.svg)
 
 ---
 
-## 🔒 Security & Storage Disclosures
+## Table of Contents
+
+- [Purpose](#purpose)
+- [Security & Storage Disclosure](#security--storage-disclosure)
+- [Features](#features)
+- [Screenshots & Demo](#screenshots--demo)
+- [Technology Stack](#technology-stack)
+- [Architecture Overview](#architecture-overview)
+- [Prerequisites](#prerequisites)
+- [Installation & Getting Started](#installation--getting-started)
+- [Environment Configuration](#environment-configuration)
+- [Development Setup & Running Locally](#development-setup--running-locally)
+- [Build Instructions](#build-instructions)
+- [Testing](#testing)
+- [Known Limitations](#known-limitations)
+- [Contributing](#contributing)
+- [License](#license)
+- [Acknowledgements](#acknowledgements)
+
+---
+
+## Purpose
+
+OpenPhotos lets you organize, browse, and back up your device's photos and videos using your own private Telegram broadcast channel—without running a dedicated backend server or paying for third-party cloud storage. Media is uploaded as full-quality documents alongside lightweight JPEG thumbnails so a fresh install can rebuild and display your gallery on demand.
+
+---
+
+## Security & Storage Disclosure
 
 > [!IMPORTANT]
-> **On-Device Security & Hardware Encryption:**
-> All sensitive local credentials (`api_id`, `api_hash`, phone number, and TDLib database keys) are encrypted on-device using **AES-256 in GCM mode** via keys generated inside the hardware-backed **Android KeyStore** (`SecureStore`).
+> **On-Device Credential Security:**
+> Local credentials (`api_id`, `api_hash`, phone number, cached vault channel/index IDs, and the TDLib database encryption key) are encrypted on-device using **AES-256-GCM** with a key generated inside **Android Keystore** (`SecureStore`), stored in Jetpack DataStore Preferences. Encrypted credentials, TDLib session files, and the local Room database are excluded from Android Auto Backup and device-to-device transfer.
 >
-> **Telegram Vault Storage Model:**
-> Media files are stored in a dedicated private broadcast channel (`OpenPhotos Vault` / `vault-marker:openphotos-v1`) under your own Telegram account as raw, full-quality Documents.
-> - **Transport Security:** Transmitted over Telegram's native **MTProto encryption**.
-> - **Storage Model:** Media resides in Telegram's cloud storage. While isolated to your private channel, files are protected by Telegram's server-side storage security and your account's 2FA credentials. *This is not end-to-end zero-knowledge client-side encryption.*
+> **Telegram Storage Model:**
+> Media files are stored in a dedicated private broadcast channel (`OpenPhotos Vault` / marker `vault-marker:openphotos-v1`) under your own Telegram account as raw Documents.
+> - **Transport:** Protected by Telegram's **MTProto** protocol.
+> - **At Rest:** Stored on Telegram's servers inside your private channel and protected by your Telegram account security (enable Two-Step Verification / 2FA). **OpenPhotos does not provide end-to-end zero-knowledge client-side encryption for uploaded media.**
+
+To report a security vulnerability, please follow [`SECURITY.md`](SECURITY.md).
 
 ---
 
-## 🌟 Key Features (V2 Architecture)
+## Features
 
-- **Unified Local & Cloud Gallery Stream:** Displays device photos/videos and Telegram cloud media in a single seamless, chronological grid with visual status badges (`LOCAL_ONLY`, `PENDING_BACKUP`, `UPLOADING`, `BACKED_UP`, `REMOTE_ONLY`).
-- **Automated MediaStore Discovery Scanner:** Automatically scans and indexes device media using lightweight queries (dimensions, durations, dates, file sizes) without loading heavy files or computing hashes upfront.
-- **Real-Time ContentObserver:** Detects newly captured camera roll photos and videos instantly and schedules continuous backups.
-- **Smart Priority Queue (`P0`–`P4`) & Anti-Starvation:**
-  - `P0`: User-selected manual uploads.
-  - `P1`: Newly created camera roll media (uploaded first).
-  - `P2`: Recent existing media (< 30 days).
-  - `P3`: Older existing media (> 30 days).
-  - `P4`: Large videos ($\ge 500\text{ MB}$) or deferred media.
-  - *Anti-Starvation:* Incrementally boosts queued age weights so older media is never starved.
-- **Adaptive Upload Scheduler & MTProto 429 Resilience:** Executes 1 active document upload at a time to prevent rate limits. Automatically catches MTProto `FLOOD_WAIT_X` responses, persists `nextAttemptTimestamp`, and surfaces live countdown banners.
-- **Telegram Vault Index V2 (Snapshots & Deltas):** Replaces monolithic JSON document rewrites with lightweight incremental journal deltas (`openphotos_journal_<seq>.json`) and periodic snapshot compaction (`openphotos_index_v2.json`).
-- **Orphaned Upload Recovery Scanner:** Automatically detects and recovers untracked Telegram document uploads if network writes are interrupted.
-- **Full-Resolution On-Demand Detail Viewer:** Pinch-to-zoom, double-tap zoom (1x $\leftrightarrow$ 2.5x), video playback, real-time download progress, and Scoped Storage MediaStore gallery export.
-- **Independent Storage Management & Free Up Space:**
-  - Three distinct deletion actions: *Delete Device Copy*, *Delete Cloud Copy*, *Delete Everywhere*.
-  - *Free Up Space:* Verifies cloud backups and recovers local disk space without deleting cloud copies.
-  - Storage Dashboard displaying local/cloud counts, thumbnail cache sizes, and recoverable storage metrics.
-- **User Curation & Albums:** Create, rename, delete albums and manage multi-album memberships independently without duplicating media files.
+All features listed below reflect the current codebase (`v1.0`):
+
+- **Telegram Authentication Flow:** On-device onboarding for `api_id` / `api_hash`, phone number, OTP code, and optional 2FA cloud password via TDLib. Supports credential updates and full TDLib logout that preserves your Telegram vault data.
+- **Unified Local & Cloud Timeline (`Photos` tab):** Displays device MediaStore items and Telegram cloud items in a single chronological grid with backup status states (`LOCAL_ONLY`, `PENDING_BACKUP`, `UPLOADING`, `BACKED_UP`, `REMOTE_ONLY`).
+- **Collections & Albums (`Collections` tab):** Browse Favorites, Trash, Videos, Cloud Only items, on-device MediaStore folders, and custom user albums (create, rename, delete, and multi-album membership).
+- **Metadata Search (`Search` tab):** Local, non-AI search and filtering by filename, MIME type, folder path, month/year, and quick presets (Videos, Photos, Favorites, Screenshots, Cloud Only, Not Backed Up, Large Files ≥ 25 MB).
+- **Backup & Storage Hub (`Backup` tab):** View local/cloud counts and recoverable space, open the manual device media picker, inspect the upload queue, and run *Free Up Space* to remove local copies only after verifying cloud backup.
+- **Adaptive Continuous Backup Engine:**
+  - Lightweight `MediaStore` discovery scanner and real-time `ContentObserver` for newly captured media.
+  - WorkManager-scheduled background backups respecting configurable Wi-Fi–only, battery-aware, photo, and video toggles.
+  - Priority queue (`P0` manual → `P1` new camera roll → `P2` recent < 30 days → `P3` older > 30 days → `P4` large videos ≥ 500 MB) with anti-starvation weighting.
+  - Single active upload pipeline with MTProto `FLOOD_WAIT` (`429`) backoff and persisted retry timestamps.
+- **Vault Index V2 (Snapshots & Deltas):** Stores incremental journal deltas (`openphotos_journal_<seq>.json`) and compacted snapshots (`openphotos_index_v2.json`) inside your private vault channel, plus an orphaned-upload reconciler.
+- **Full-Screen Detail Viewer:** Swipe navigation, pinch-to-zoom and double-tap zoom for images, in-app video playback via Media3 ExoPlayer, on-demand full-resolution downloads with progress tracking, and explicit MediaStore export (`Download`).
+- **Independent Storage Actions:** Manage local and cloud copies independently (*Delete Device Copy*, *Delete Cloud Copy*, *Delete Everywhere*).
 
 ---
 
-## 🏗️ Architecture & System Blueprint
+## Screenshots & Demo
+
+Screenshots and a recorded demo walkthrough are **not yet included** in this repository. Contributions with anonymized emulator screenshots (avoiding personal photos, phone numbers, or API credentials) are welcome via pull request.
+
+---
+
+## Technology Stack
+
+| Layer | Technology |
+| --- | --- |
+| Language | Kotlin `2.0.21` |
+| UI Framework | Jetpack Compose (BOM `2024.12.01`), Material 3, Material Icons Extended |
+| Navigation | Navigation Compose `2.9.8` |
+| Architecture | Single-activity MVVM with Hilt DI (`2.57.1`) and Kotlin Coroutines (`1.10.1`) |
+| Telegram Client | TDLib prebuilt AAR (`com.github.tdlibx:td:1.8.56` via JitPack) |
+| Local Database | Room `2.6.1` (schema v4, exported JSON schemas in `app/schemas/`) |
+| Preferences & Crypto | Jetpack DataStore Preferences `1.1.4` + Android Keystore (`AES/GCM/NoPadding`) |
+| Serialization | `kotlinx-serialization-json` `1.7.3` |
+| Background Work | WorkManager `2.10.1` + Hilt-Work `1.2.0` |
+| Media & Thumbnails | Media3 ExoPlayer `1.5.1`, Coil 3 (`3.2.0`) |
+| Build System | Gradle `8.11.1`, Android Gradle Plugin `8.7.3`, KSP `2.0.21-1.0.28` |
+| Bundled Fonts | Space Grotesk, Inter, JetBrains Mono |
+| Testing | JUnit 4 (`4.13.2`), AndroidX Test JUnit / Espresso |
+
+---
+
+## Architecture Overview
 
 ```mermaid
 graph TD
-    subgraph Presentation Layer [Jetpack Compose & Material 3]
+    subgraph UI ["Presentation Layer (Jetpack Compose & Material 3)"]
         Nav[AppNavGraph]
-        Gallery[GalleryScreen & DetailScreen]
-        Upload[UploadScreen & Queue]
-        Settings[SettingsScreen & StorageDashboard]
+        Auth[Auth Flow Screens]
+        Gallery["Photos / Collections / Search / Detail"]
+        BackupUI["Media Picker / Upload Queue / Storage Dashboard"]
+        Settings[SettingsScreen]
     end
 
-    subgraph Domain & Repository Layer
+    subgraph Data ["Domain & Repository Layer"]
         TAR[TelegramAuthRepository]
         VCR[VaultChannelRepository]
-        IR[IndexRepository V2]
-        UR[UploadRepository / AdaptiveUploadScheduler]
+        IR[IndexRepository & VaultIndexJournalEngine]
+        UR["UploadRepository / AdaptiveUploadScheduler"]
         VR[ViewerRepository]
-        MR[MediaRepository / MediaDiscoveryScanner]
+        MR["MediaRepository / MediaDiscoveryScanner"]
         SMR[StorageManagementRepository]
+        AR[AlbumRepository]
     end
 
-    subgraph Data & Storage Services
-        TC[TelegramClient TDLib Wrapper]
-        SS[SecureStore KeyStore AES-256/GCM]
-        Room[(Room VaultDatabase v4)]
-        WM[AdaptiveBackupWorker WorkManager]
+    subgraph Infra ["Local Storage & Background Services"]
+        TC["TelegramClient (TDLib Wrapper)"]
+        SS["SecureStore (Keystore AES-256-GCM)"]
+        Room[("Room VaultDatabase v4")]
+        WM["AdaptiveBackupWorker / MediaWatcherWorker"]
     end
 
-    subgraph Telegram Infrastructure
-        Vault[Private Broadcast Channel: OpenPhotos Vault]
-        IndexV2[Index Snapshots & Journal Deltas]
-        Docs[Raw Media Documents]
+    subgraph Telegram ["Telegram Cloud (User Account)"]
+        Vault["Private Channel: OpenPhotos Vault"]
+        Index["Index Snapshot & Journal Deltas"]
+        Docs["Raw Media Documents & Thumbnails"]
     end
 
-    Nav --> Gallery & Upload & Settings
-    Gallery & Upload & Settings --> TAR & VCR & IR & UR & VR & MR & SMR
+    Nav --> Auth & Gallery & BackupUI & Settings
+    Auth & Gallery & BackupUI & Settings --> TAR & VCR & IR & UR & VR & MR & SMR & AR
     TAR & VCR & IR & UR & VR & SMR --> TC
     SS --> TAR & VCR & IR
-    Room <--> IR & UR & VR & MR & SMR
-    WM --> UR
+    Room <--> IR & UR & VR & MR & SMR & AR
+    WM --> UR & MR
 
-    TC <==>|MTProto Protocol| Vault
-    Vault --> IndexV2
+    TC <==>|MTProto| Vault
+    Vault --> Index
     Vault --> Docs
+```
+
+### Project Layout
+
+```text
+OpenPhotos/
+├── app/
+│   ├── schemas/                  # Exported Room database schemas (v1–v4)
+│   └── src/
+│       ├── main/java/com/qaxlabs/openphotos/
+│       │   ├── data/             # Repositories, TDLib client, SecureStore, Preferences
+│       │   │   ├── db/           # Room entities, DAOs, VaultDatabase
+│       │   │   ├── di/           # Hilt DI modules
+│       │   │   ├── engine/       # Adaptive backup engine, scheduler, journal, reconciler
+│       │   │   └── util/         # MediaStore scanner, observer, thumbnail generator
+│       │   └── ui/               # Compose screens, ViewModels, theme, components
+│       ├── main/res/             # Icons, drawables, fonts, XML rules
+│       ├── test/                 # JVM unit tests
+│       └── androidTest/          # Instrumented tests
+├── docs/                         # PRD, DRD, tech stack, and design system specs
+├── gradle/                       # Gradle wrapper & catalog
+├── .github/                      # Issue/PR templates, CI workflow, Dependabot config
+├── build.gradle.kts
+├── settings.gradle.kts
+└── app/build.gradle.kts
+```
+
+Additional design and product documentation lives in [`docs/`](docs/):
+- [`docs/tech_stack.md`](docs/tech_stack.md)
+- [`docs/detailed_requirements_document.md`](docs/detailed_requirements_document.md)
+- [`docs/design_system.md`](docs/design_system.md)
+- [`docs/telegram_storage_android_prd.md`](docs/telegram_storage_android_prd.md)
+
+---
+
+## Prerequisites
+
+- **JDK:** Java 17 or Java 21 (the Gradle daemon JVM config targets JDK 21; bytecode targets JVM 17)
+- **Android Studio:** Ladybug (2024.2) or newer recommended
+- **Android SDK:**
+  - `compileSdk`: `35` (Android 15)
+  - `targetSdk`: `35` (Android 15)
+  - `minSdk`: `26` (Android 8.0)
+- **Network Access:** Needed on first build to fetch dependencies from Google Maven, Maven Central, and JitPack (`com.github.tdlibx:td`).
+- **Telegram API Credentials:** Create a free `api_id` and `api_hash` at [my.telegram.org](https://my.telegram.org) (entered in the app at runtime, never committed to code).
+
+---
+
+## Installation & Getting Started
+
+1. **Clone the repository:**
+   ```bash
+   git clone https://github.com/Yadavallitejas/OpenPhotos.git
+   cd OpenPhotos
+   ```
+
+2. **Ensure Gradle wrapper is executable (macOS/Linux):**
+   ```bash
+   chmod +x gradlew
+   ```
+
+3. **Build and install the debug APK** on a connected Android device or emulator:
+   ```bash
+   ./gradlew :app:installDebug
+   ```
+
+4. **First Launch:**
+   - Open **OpenPhotos** on your device.
+   - Enter your personal Telegram `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org).
+   - Sign in with your phone number, OTP code, and 2FA cloud password (if enabled).
+   - Grant photo/video and notification permissions when prompted.
+
+Prebuilt debug APKs from tagged releases are published on the [GitHub Releases](https://github.com/Yadavallitejas/OpenPhotos/releases) page.
+
+---
+
+## Environment Configuration
+
+OpenPhotos requires **no `.env` file** for local builds or development. Telegram credentials are entered at runtime inside the app and encrypted via Android Keystore.
+
+See [`.env.example`](.env.example) for placeholder documentation covering runtime credentials and optional release signing variables if you choose to configure signed release builds.
+
+---
+
+## Development Setup & Running Locally
+
+1. Open the cloned `OpenPhotos` folder in **Android Studio**.
+2. Wait for Gradle sync to finish (Android Studio will configure `local.properties` with your local `sdk.dir` automatically; `local.properties` is gitignored).
+3. If building from the command line without Android Studio, set `ANDROID_HOME` (or create `local.properties` with `sdk.dir=/path/to/android/sdk`).
+4. Select an emulator or physical device running Android 8.0 (API 26) or higher and click **Run** (or execute `./gradlew :app:installDebug`).
+
+---
+
+## Build Instructions
+
+### Debug APK
+```bash
+./gradlew :app:assembleDebug
+```
+Output: `app/build/outputs/apk/debug/openphotos-debug.apk`
+
+### Release APK (unsigned)
+```bash
+./gradlew :app:assembleRelease
+```
+> **Note:** Release minification (`isMinifyEnabled`) is currently disabled and no signing configuration is committed in `app/build.gradle.kts`. Configure your own keystore locally or via CI secrets before distributing production builds.
+
+### Android Lint
+```bash
+./gradlew :app:lintDebug
+```
+> **Known issue:** On the current AGP `8.7.3` + AndroidX dependency combination, `:app:lintDebug` crashes in `androidx.lifecycle.lint.NonNullableMutableLiveDataDetector` (`IncompatibleClassChangeError` on `KaCallableMemberCall`). Aligning AGP/AndroidX versions (or disabling `NullSafeMutableLiveData` in `android.lint`) is required before re-enabling lint as a blocking CI check.
+
+---
+
+## Testing
+
+### JVM Unit Tests
+```bash
+./gradlew :app:testDebugUnitTest
+```
+Unit tests are located in `app/src/test/java/com/qaxlabs/openphotos/` and cover the backup engine, adaptive upload scheduler, priority queue, journal engine, orphaned upload reconciler, media discovery scanner, repositories, gallery filters, and index V2 migration helpers.
+
+### Instrumented Tests (device or emulator required)
+```bash
+./gradlew :app:connectedDebugAndroidTest
 ```
 
 ---
 
-## 📥 Build & Setup Instructions
+## Known Limitations
 
-### Prerequisites
-- **Android Studio Ladybug / JDK 17+**
-- **Android SDK:** Compile SDK 35, Min SDK 26 (Android 8.0+)
-- **Telegram API Credentials:** Obtain a free `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org).
-
-### Build Commands
-
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/Yadavallitejas/open-photos.git
-   cd open-photos
-   ```
-
-2. **Build Debug APK:**
-   ```bash
-   ./gradlew app:assembleDebug
-   ```
-
-3. **Run Unit Test Suite:**
-   ```bash
-   ./gradlew testDebugUnitTest
-   ```
-
-4. **Install to Device:**
-   ```bash
-   ./gradlew app:installDebug
-   ```
+- **No end-to-end client-side media encryption:** Media is protected in transit by MTProto and stored in your private Telegram channel, not encrypted with a separate user-held key.
+- **Database migration `3 → 4`:** `VaultDatabase.MIGRATION_3_4` is currently out of sync with the exported v4 schema (`backup_sessions` table and updated `backup_tasks` columns). Because `fallbackToDestructiveMigration()` is enabled, upgrading directly from v3 may need alignment before production upgrades.
+- **Release build configuration:** `app/build.gradle.kts` currently sets `isMinifyEnabled = false` and references `proguard-rules.pro` (not yet present; default keep rules live in `app/src/main/keepRules/rules.keep`).
+- **Pre-release signing:** Official release APKs are currently debug builds without a release signing key.
 
 ---
 
-## 📄 License
+## Contributing
 
-Distributed under the **Apache License 2.0**. See [`LICENSE`](LICENSE) for details.
+Contributions are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before opening an issue or pull request.
+
+See [`CHANGELOG.md`](CHANGELOG.md) for release history.
+
+---
+
+## License
+
+This project is licensed under the **MIT License**. See [`LICENSE`](LICENSE) for the full text.
+
+---
+
+## Acknowledgements
+
+OpenPhotos is built on top of open-source software and typefaces:
+
+- [TDLib](https://github.com/tdlib/td) (Boost Software License 1.0) and [tdlibx/td](https://github.com/tdlibx/td) for the prebuilt Android AAR
+- [AndroidX](https://developer.android.com/jetpack), Jetpack Compose, Room, Hilt, WorkManager, DataStore, and Media3 (Apache License 2.0)
+- [Coil](https://github.com/coil-kt/coil) for image and video thumbnail loading (Apache License 2.0)
+- [Kotlin Coroutines & kotlinx.serialization](https://github.com/Kotlin) (Apache License 2.0)
+- [Inter](https://github.com/rsms/inter), [Space Grotesk](https://github.com/floriankarsten/space-grotesk), and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) (SIL Open Font License 1.1)

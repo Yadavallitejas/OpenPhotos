@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/Yadavallitejas/OpenPhotos/security/advisories/new
+    about: Please report security issues privately rather than opening a public issue.
+  - name: Read the Documentation
+    url: https://github.com/Yadavallitejas/OpenPhotos#readme
+    about: Setup instructions, architecture overview, and known limitations.
