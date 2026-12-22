@@ -211,7 +211,7 @@ fun SettingsScreen(
                     Column {
                         OpenPhotosWordmark(style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "Telegram Cloud Vault • v2.0",
+                            text = "Telegram Cloud Vault • v${com.qaxlabs.openphotos.BuildConfig.VERSION_NAME}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -221,7 +221,7 @@ fun SettingsScreen(
                 SettingsRow(
                     icon = Icons.Filled.Info,
                     label = "Version",
-                    value = "v2.0",
+                    value = "v${com.qaxlabs.openphotos.BuildConfig.VERSION_NAME}",
                     isDataText = true,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 12.dp))
@@ -229,7 +229,7 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Yadavallitejas/open-photos"))
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Yadavallitejas/OpenPhotos"))
                             context.startActivity(intent)
                         },
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -252,7 +252,7 @@ fun SettingsScreen(
                         )
                     }
                     Text(
-                        text = "open-photos",
+                        text = "OpenPhotos",
                         style = DataTextStyle,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -262,7 +262,7 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.apache.org/licenses/LICENSE-2.0"))
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://opensource.org/license/mit"))
                             context.startActivity(intent)
                         },
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -285,7 +285,7 @@ fun SettingsScreen(
                         )
                     }
                     Text(
-                        text = "Apache 2.0",
+                        text = "MIT License",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -176,7 +176,11 @@ restraint: everything else stays quiet around it).
    glass top bar (title only, minimal), floating glass bottom nav.
 4. **Full-screen viewer** — pure black background, image/video fills the
    frame, glass control bar fades in/out on tap, swipe left/right between
-   items, swipe down to dismiss.
+   items, swipe down to dismiss. Supports pinch-to-zoom and double-tap
+   zoom on images. The glass control bar includes an explicit "Download"
+   action (saves permanently to the device) — visually distinct from just
+   viewing, so it's clear browsing the vault doesn't fill up local storage
+   on its own.
 5. **Selection & backup** — long-press enters selection mode on the
    gallery grid; a glass capsule pinned to the bottom shows selected count
    + total size with a "Back up N items" primary pill.
