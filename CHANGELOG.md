@@ -7,17 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-22
+
 ### Added
-- Open-source community documentation: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, and `.env.example`.
-- GitHub issue templates (Bug Report, Feature Request), Pull Request template, and Dependabot configuration for Gradle and GitHub Actions.
-- CI workflow checks for JVM unit tests and least-privilege separation between CI builds and tagged releases (`lintDebug` temporarily deferred due to an AGP `8.7.3` / `NonNullableMutableLiveDataDetector` crash).
+- Google Photos-inspired Material 3 UX overhaul across Photos timeline, Collections (Favorites, Trash, Videos, Cloud Only, Device Folders, User Albums), Metadata Search, and Backup/Storage hub.
+- Cross-device album synchronization via Vault Index V2 snapshots (pinned in the vault channel and discoverable via server-side search) and backward-compatible incremental `VaultIndexDelta` album payloads.
+- Telegram anti-spam pacing and automatic recovery: sequential upload pacing with jitter and periodic batch cooldowns, full detection of TDLib `420`/`429` (`FLOOD_WAIT` / `SLOWMODE_WAIT`) and account restrictions, and automatic delayed `WorkManager` resume.
+- Live foreground backup progress & completion notifications (`BackupNotificationHelper`, `AdaptiveBackupWorker`) with Android 13+ `POST_NOTIFICATIONS` support.
+- Urgent queue-top prioritization: opening or selecting queued/pending items and tapping Back up promotes them immediately ahead of bulk Backup All queues.
+- Crisp vector OpenPhotos branding (`ic_brand_mark`, `ic_brand_cloud_badge`, adaptive launcher icon) across launcher, splash, onboarding, top app bar, and Settings.
+- Open-source community documentation (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.env.example`), GitHub issue/PR templates, and Dependabot configuration.
+- CI workflow checks for JVM unit tests, updated GitHub Actions (`checkout@v7`, `setup-java@v6`, `upload-artifact@v7`, `download-artifact@v8`), and least-privilege tag-only release publishing (`lintDebug` temporarily deferred due to an AGP `8.7.3` / `NonNullableMutableLiveDataDetector` crash).
 
 ### Changed
-- Standardized project license references to **MIT License** across `README.md` and `SettingsScreen.kt` to match the existing `LICENSE` file.
-- Updated repository URLs in `README.md` and `SettingsScreen.kt` from `open-photos` to `OpenPhotos`.
-- Updated `SettingsScreen.kt` to read the displayed app version dynamically from `BuildConfig.VERSION_NAME` (`v1.0`).
+- Batched Room media discovery diffs and chunked ID queries (500-item batches) to eliminate main-thread freezes, SQLite variable-limit errors, and UI lag during large backups.
+- Reduced RAM and SQLite churn while uploading via SQL session progress aggregation, throttled DB progress updates (`2.5s`), incremental delta index pushes (`deltaMediaIds`), and `RGB_565` thumbnail decoding.
+- Standardized project license references to **MIT License** across `README.md` and `SettingsScreen.kt`.
+- Updated `SettingsScreen.kt` to read the displayed app version dynamically from `BuildConfig.VERSION_NAME` (`v1.1.0`) and canonical `OpenPhotos` links.
 - Consolidated duplicate documentation files under `docs/` (`design_system copy.md` merged into `design_system.md`; superseded `DRD.md` removed in favor of `detailed_requirements_document.md`).
 - Expanded `.gitignore` to exclude signing keys, keystores, `.env.*` files, and native build directories.
+
+### Fixed
+- Fixed EXIF thumbnail orientation, Telegram thumbnail/full-res `file_reference` refresh (`GetChatHistory`), `UpdateMessageSendSucceeded` temp message ID race, and single-item failure handling so queues continue instead of stalling.
+- Fixed Android 11+ free-up-space device deletion consent (`MediaStore.createDeleteRequest`) and Android 14+ selected photos permission support (`READ_MEDIA_VISUAL_USER_SELECTED`).
 
 ### Security
 - Wired `backup_rules.xml` and `data_extraction_rules.xml` into `AndroidManifest.xml` to exclude encrypted credential DataStore (`openphotos_secure.preferences_pb`), TDLib session files (`tdlib/`), and the local Room database (`vault_db`) from Android Auto Backup and device-to-device transfers.
@@ -37,5 +49,6 @@ Initial public release of OpenPhotos.
 - Automated GitHub Actions debug APK build workflow (#1, #2).
 - Unit test suite covering repositories, backup engine, scheduler, discovery scanner, index migration, and gallery filtering.
 
-[Unreleased]: https://github.com/Yadavallitejas/OpenPhotos/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Yadavallitejas/OpenPhotos/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Yadavallitejas/OpenPhotos/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Yadavallitejas/OpenPhotos/releases/tag/v1.0.0

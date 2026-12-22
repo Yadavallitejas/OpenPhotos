@@ -9,6 +9,23 @@ updates:
       - "dependencies"
     commit-message:
       prefix: "chore(deps)"
+    groups:
+      gradle-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # Pinned to the AGP 8.7.3 / Kotlin 2.0.21 / Gradle 8.11.1 toolchain until coordinated upgrade
+      - dependency-name: "com.android.application"
+        versions: [">= 9.0.0"]
+      - dependency-name: "org.jetbrains.kotlin.*"
+        versions: [">= 2.1.0"]
+      - dependency-name: "com.google.devtools.ksp"
+        versions: [">= 2.1.0"]
+      - dependency-name: "com.google.dagger.hilt.android"
+        versions: [">= 2.58.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -20,3 +37,7 @@ updates:
       - "ci"
     commit-message:
       prefix: "ci(deps)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

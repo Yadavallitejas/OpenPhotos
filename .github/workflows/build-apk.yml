@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   verify:
-    name: Test, Lint & Build Debug APK
+    name: Test & Build Debug APK
     runs-on: ubuntu-latest
     permissions:
       contents: read
