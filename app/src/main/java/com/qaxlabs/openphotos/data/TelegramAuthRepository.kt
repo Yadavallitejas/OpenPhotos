@@ -91,6 +91,8 @@ class TelegramAuthRepository @Inject constructor(
 
     private val authMutex = Mutex()
     private var hasSentParameters = false
+    private var manualCredentialsPending = false
+    private var lastScreenState: AuthState = AuthState.Initializing
 
     init {
         scope.launch {
@@ -131,6 +133,12 @@ class TelegramAuthRepository @Inject constructor(
             is TdApi.AuthorizationStateWaitTdlibParameters -> {
                 if (hasSentParameters) return
 
+                if (manualCredentialsPending) {
+                    lastScreenState = AuthState.WaitingCredentials
+                    _authState.value = AuthState.WaitingCredentials
+                    return
+                }
+
                 // Try to auto-initialise from saved credentials (subsequent launches).
                 val savedId   = secureStore.getApiId()
                 val savedHash = secureStore.getApiHash()
@@ -141,30 +149,37 @@ class TelegramAuthRepository @Inject constructor(
                         .onFailure { error ->
                             Log.e(TAG, "Auto-initialization failed: ${error.message}", error)
                             hasSentParameters = false
-                            // Keep credentials so a transient TDLib startup failure does not
-                            // turn every subsequent launch into first-run setup.
+                            lastScreenState = AuthState.WaitingCredentials
                             _authState.value = AuthState.WaitingCredentials
                         }
                 } else {
                     // First run — ask the user for credentials.
+                    lastScreenState = AuthState.WaitingCredentials
                     _authState.value = AuthState.WaitingCredentials
                 }
             }
 
             is TdApi.AuthorizationStateWaitPhoneNumber -> {
-                hasSentParameters = true // Ensure flag is set if we reached this state via manual entry
+                if (manualCredentialsPending) return
+                hasSentParameters = true
+                lastScreenState = AuthState.WaitingPhoneNumber
                 _authState.value = AuthState.WaitingPhoneNumber
             }
 
             is TdApi.AuthorizationStateWaitCode -> {
+                if (manualCredentialsPending) return
+                lastScreenState = AuthState.WaitingCode
                 _authState.value = AuthState.WaitingCode
             }
 
             is TdApi.AuthorizationStateWaitPassword -> {
+                if (manualCredentialsPending) return
+                lastScreenState = AuthState.WaitingPassword
                 _authState.value = AuthState.WaitingPassword
             }
 
             is TdApi.AuthorizationStateReady -> {
+                manualCredentialsPending = false
                 if (_authState.value is AuthState.Authenticated) return
 
                 val cachedPhone = secureStore.getPhoneNumber() ?: "unknown"
@@ -193,13 +208,17 @@ class TelegramAuthRepository @Inject constructor(
 
             is TdApi.AuthorizationStateLoggingOut,
             is TdApi.AuthorizationStateClosing -> {
-                _authState.value = AuthState.Initializing
+                if (!manualCredentialsPending) {
+                    _authState.value = AuthState.Initializing
+                }
             }
 
             is TdApi.AuthorizationStateClosed -> {
-                _authState.value = AuthState.Initializing
                 hasSentParameters = false
-                // Recreate the client after a clean close (e.g. logout).
+                if (!manualCredentialsPending) {
+                    _authState.value = AuthState.Initializing
+                }
+                // Recreate the client after a clean close (e.g. logout or credential edit).
                 client.destroy()
                 client.create()
             }
@@ -212,17 +231,47 @@ class TelegramAuthRepository @Inject constructor(
 
     // ── Public API called by AuthViewModel ────────────────────────────────
 
+    suspend fun getSavedApiId(): Int? = secureStore.getApiId()
+
+    suspend fun getSavedApiHash(): String? = secureStore.getApiHash()
+
     /**
      * Sets TDLib parameters and persists the credentials.
-     * Called once on first run when the user submits api_id + api_hash.
+     * Re-initializes TDLib cleanly if parameters had already been applied earlier.
      */
     suspend fun initTdLib(apiId: Int, apiHash: String) = authMutex.withLock {
+        manualCredentialsPending = false
+        val currentState = runCatching { client.send(TdApi.GetAuthorizationState()) }.getOrNull()
+        if (currentState != null && currentState !is TdApi.AuthorizationStateWaitTdlibParameters) {
+            restartTdlibToWaitParametersLocked()
+        }
         hasSentParameters = true
         try {
             performInitTdLib(apiId, apiHash)
         } catch (e: Exception) {
             hasSentParameters = false
             throw e
+        }
+    }
+
+    private suspend fun restartTdlibToWaitParametersLocked() {
+        val waitParamsDeferred = scope.async {
+            withTimeoutOrNull(4_000L) {
+                client.updates
+                    .filterIsInstance<TdApi.UpdateAuthorizationState>()
+                    .first { it.authorizationState is TdApi.AuthorizationStateWaitTdlibParameters }
+            }
+        }
+        runCatching { client.close() }
+        val arrived = waitParamsDeferred.await()
+        if (arrived == null) {
+            client.destroy()
+            client.create()
+            withTimeoutOrNull(2_000L) {
+                client.updates
+                    .filterIsInstance<TdApi.UpdateAuthorizationState>()
+                    .first { it.authorizationState is TdApi.AuthorizationStateWaitTdlibParameters }
+            }
         }
     }
 
@@ -294,27 +343,47 @@ class TelegramAuthRepository @Inject constructor(
 
     /** Resets the auth flow to the phone number entry stage. */
     fun resetToPhoneEntry() {
+        manualCredentialsPending = false
+        lastScreenState = AuthState.WaitingPhoneNumber
         _authState.value = AuthState.WaitingPhoneNumber
     }
 
-    /** Resets the auth flow to the API credentials entry stage. */
+    /**
+     * Resets the auth flow back to API credentials so users can fix an invalid api_id/api_hash
+     * without uninstalling the app, closing TDLib cleanly in the background.
+     */
     fun resetToCredentials() {
         scope.launch {
             authMutex.withLock {
+                manualCredentialsPending = true
                 hasSentParameters = false
+                lastScreenState = AuthState.WaitingCredentials
                 _authState.value = AuthState.WaitingCredentials
+                val curState = runCatching { client.send(TdApi.GetAuthorizationState()) }.getOrNull()
+                if (curState != null && curState !is TdApi.AuthorizationStateWaitTdlibParameters) {
+                    runCatching { client.close() }
+                }
             }
         }
     }
 
     /** Emits an [AuthState.Error] without touching TDLib (e.g. for local validation). */
     fun emitError(message: String) {
+        if (_authState.value !is AuthState.Error && _authState.value !is AuthState.Initializing) {
+            lastScreenState = _authState.value
+        }
         _authState.value = AuthState.Error(message)
     }
 
-    /** Clears the current error and restores the previous waiting state. */
+    /** Clears the current error and restores the active onboarding step cleanly. */
     fun clearError() {
-        // Re-request the current TDLib auth state so the flow self-heals.
+        if (_authState.value is AuthState.Error) {
+            val restore = lastScreenState
+            if (restore != AuthState.Initializing) {
+                _authState.value = restore
+                return
+            }
+        }
         scope.launch {
             try {
                 val result = client.send(TdApi.GetAuthorizationState())

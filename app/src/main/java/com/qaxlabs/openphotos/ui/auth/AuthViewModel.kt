@@ -14,18 +14,29 @@ import javax.inject.Inject
 
 /**
  * ViewModel for the entire auth flow.
- *
- * ARCHITECTURE CONTRACT (tech_stack.md §3):
- * This class does NOT import or reference any TDLib class.
- * All Telegram operations are delegated to [TelegramAuthRepository].
- *
- * Shared across all auth screens via a nested navigation graph so that
- * each screen sees the same instance (see [AppNavGraph]).
  */
 @HiltViewModel
 class AuthViewModel @Inject constructor(
     private val repository: TelegramAuthRepository,
 ) : ViewModel() {
+
+    companion object {
+        private val API_HASH_REGEX = Regex("^[0-9a-fA-F]{32}$")
+
+        fun isValidApiId(apiIdRaw: String): Boolean {
+            val id = apiIdRaw.trim().toIntOrNull() ?: return false
+            return id > 0
+        }
+
+        fun isValidApiHash(apiHash: String): Boolean {
+            return API_HASH_REGEX.matches(apiHash.trim())
+        }
+
+        fun isValidOtpCode(code: String): Boolean {
+            val trimmed = code.trim()
+            return trimmed.length in 5..8 && trimmed.all { it.isDigit() }
+        }
+    }
 
     /** Mirrors [TelegramAuthRepository.authState] — the single source of truth. */
     val authState: StateFlow<AuthState> = repository.authState
@@ -33,39 +44,88 @@ class AuthViewModel @Inject constructor(
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
+    private val _savedApiId = MutableStateFlow("")
+    val savedApiId: StateFlow<String> = _savedApiId.asStateFlow()
+
+    private val _savedApiHash = MutableStateFlow("")
+    val savedApiHash: StateFlow<String> = _savedApiHash.asStateFlow()
+
+    init {
+        loadSavedCredentials()
+    }
+
+    fun loadSavedCredentials() {
+        viewModelScope.launch {
+            _savedApiId.value = repository.getSavedApiId()?.toString().orEmpty()
+            _savedApiHash.value = repository.getSavedApiHash().orEmpty()
+        }
+    }
+
     // ── Credentials Screen ─────────────────────────────────────────────────
 
-    fun onApiCredentialsSubmitted(apiIdRaw: String, apiHash: String) {
-        val apiId = apiIdRaw.trim().toIntOrNull()
+    fun onApiCredentialsSubmitted(apiIdRaw: String, apiHashRaw: String) {
+        val trimmedId = apiIdRaw.trim()
+        val trimmedHash = apiHashRaw.trim()
+        val apiId = trimmedId.toIntOrNull()
         if (apiId == null || apiId <= 0) {
-            repository.emitError("api_id must be a positive integer.")
+            repository.emitError("api_id must be a valid positive number from my.telegram.org.")
             return
         }
-        if (apiHash.isBlank()) {
+        if (trimmedHash.isEmpty()) {
             repository.emitError("api_hash cannot be empty.")
             return
         }
-        launchAuth { repository.initTdLib(apiId, apiHash.trim()) }
+        if (!isValidApiHash(trimmedHash)) {
+            repository.emitError("api_hash must be a 32-character hexadecimal key from my.telegram.org.")
+            return
+        }
+        _savedApiId.value = trimmedId
+        _savedApiHash.value = trimmedHash
+        launchAuth { repository.initTdLib(apiId, trimmedHash) }
     }
 
     // ── Phone Screen ───────────────────────────────────────────────────────
 
     fun onPhoneSubmitted(phone: String) {
-        if (phone.isBlank()) {
-            repository.emitError("Please enter your phone number.")
+        val trimmed = phone.trim()
+        if (trimmed.isBlank() || trimmed.count { it.isDigit() } < 6) {
+            repository.emitError("Please select your country and enter a valid phone number.")
             return
         }
-        launchAuth { repository.setPhoneNumber(phone.trim()) }
+        viewModelScope.launch {
+            _isLoading.value = true
+            try {
+                repository.setPhoneNumber(trimmed)
+            } catch (e: TelegramException) {
+                val msg = e.message.orEmpty()
+                val upper = msg.uppercase()
+                val friendly = if (upper.contains("API_ID") || upper.contains("API_HASH")) {
+                    "Telegram rejected your api_id or api_hash ($msg). Tap 'Change API credentials' below to edit them."
+                } else {
+                    "$msg — If this keeps happening, check your phone number or tap 'Change API credentials' below."
+                }
+                repository.emitError(friendly)
+            } catch (e: Exception) {
+                repository.emitError(e.message ?: "Unexpected error")
+            } finally {
+                _isLoading.value = false
+            }
+        }
     }
 
     // ── OTP Screen ─────────────────────────────────────────────────────────
 
     fun onCodeSubmitted(code: String) {
-        if (code.isBlank()) {
+        val trimmed = code.trim()
+        if (trimmed.isBlank()) {
             repository.emitError("Please enter the verification code.")
             return
         }
-        launchAuth { repository.submitCode(code.trim()) }
+        if (!isValidOtpCode(trimmed)) {
+            repository.emitError("Verification codes must be 5 to 8 digits.")
+            return
+        }
+        launchAuth { repository.submitCode(trimmed) }
     }
 
     fun onBackToPhoneRequested() {
@@ -73,6 +133,7 @@ class AuthViewModel @Inject constructor(
     }
 
     fun onBackToCredentialsRequested() {
+        loadSavedCredentials()
         repository.resetToCredentials()
     }
 
@@ -96,10 +157,6 @@ class AuthViewModel @Inject constructor(
 
     // ── Helpers ────────────────────────────────────────────────────────────
 
-    /**
-     * Wraps an auth operation: sets isLoading, runs [block], maps
-     * [TelegramException] → [AuthState.Error] without exposing TDLib types.
-     */
     private fun launchAuth(block: suspend () -> Unit) {
         viewModelScope.launch {
             _isLoading.value = true

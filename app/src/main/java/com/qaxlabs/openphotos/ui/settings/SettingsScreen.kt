@@ -34,6 +34,7 @@ import com.qaxlabs.openphotos.ui.auth.AuthViewModel
 import com.qaxlabs.openphotos.ui.components.GlassBox
 import com.qaxlabs.openphotos.ui.components.OpenPhotosCloudBadge
 import com.qaxlabs.openphotos.ui.components.OpenPhotosWordmark
+import com.qaxlabs.openphotos.ui.components.SocialLinksBar
 import com.qaxlabs.openphotos.ui.theme.DataTextStyle
 import com.qaxlabs.openphotos.ui.util.formatFileSize
 
@@ -292,6 +293,10 @@ fun SettingsScreen(
                 }
             }
 
+            SettingsSection(title = "Follow Qax Labs") {
+                SocialLinksBar(title = "Community & Updates")
+            }
+
             OutlinedButton(
                 onClick = { showLogoutDialog = true },
                 shape = RoundedCornerShape(16.dp),
@@ -420,15 +425,20 @@ private fun EditCredentialsDialog(
         onDismissRequest = onDismiss,
         title = { Text("Edit API Credentials") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+            ) {
                 Text(
-                    text = "Enter your Telegram api_id and api_hash from my.telegram.org.",
+                    text = "Enter your Telegram api_id and 32-character api_hash from my.telegram.org.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedTextField(
                     value = idText,
-                    onValueChange = { idText = it },
+                    onValueChange = { if (it.all { c -> c.isDigit() }) idText = it },
                     label = { Text("api_id") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -455,9 +465,9 @@ private fun EditCredentialsDialog(
                     val parsedId = idText.trim().toIntOrNull()
                     val trimmedHash = hashText.trim()
                     if (parsedId == null || parsedId <= 0) {
-                        errorMessage = "Invalid api_id (numeric required)"
-                    } else if (trimmedHash.isBlank()) {
-                        errorMessage = "api_hash cannot be empty"
+                        errorMessage = "Invalid api_id (positive number required)"
+                    } else if (!AuthViewModel.isValidApiHash(trimmedHash)) {
+                        errorMessage = "api_hash must be 32 hexadecimal characters"
                     } else {
                         onSave(parsedId, trimmedHash)
                     }
