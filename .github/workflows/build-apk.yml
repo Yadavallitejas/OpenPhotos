@@ -81,7 +81,7 @@ jobs:
           path: dist
 
       - name: Publish or update GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/openphotos-debug.apk
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.2.0' }}
